@@ -1614,6 +1614,46 @@ git_q clone "$WORK/pqrepo" "$WORK/clone-pqblind"
   HOME=$BLINDHOME glassine init >/dev/null 2>&1 || fail 'init failed with an uncommented keys file'
   grep -q 'tok: pq-demo' secrets/a.yaml || fail 'an uncommented keys file was wrongly ruled out'
 )
+# An envelope that also holds a non-age master key (pgp, kms, …) may open
+# through it, which no keys-file comment can tell: its `created_at` field must
+# keep sops in play for the stranger, in init's refresh and in a smudge. The
+# pgp entry is committed raw (no filter), as another host's sops would write it.
+git_q clone "$WORK/pqrepo" "$WORK/pqrepo-pgp"
+(
+  cd "$WORK/pqrepo-pgp"
+  git config user.name test && git config user.email test@example.invalid
+  {
+    cat "$WORK/pq.enc"
+    printf '    pgp:\n        - created_at: "2026-01-01T00:00:00Z"\n'
+    printf '          enc: unused\n          fp: 0000000000000000000000000000000000000000\n'
+  } >"$WORK/pgp.enc"
+  blob=$(git hash-object -w --no-filters "$WORK/pgp.enc")
+  git update-index --add --cacheinfo "100644,$blob,secrets/pgp.yaml"
+  git commit -qm 'envelope that also holds a pgp master key'
+)
+git_q clone "$WORK/pqrepo-pgp" "$WORK/clone-pqpgp"
+(
+  cd "$WORK/clone-pqpgp"
+  : >"$WORK/sopscalls"
+  INIT_OUT=$(HOME=$STRANGERPQ PATH="$WORK/sopsshim:$PATH" glassine init 2>&1) ||
+    fail "init failed beside a pgp-keyed envelope: $INIT_OUT"
+  grep -q 'secrets/pgp.yaml' "$WORK/sopscalls" ||
+    fail 'init ruled out an envelope with a non-age master key without asking sops'
+  ! grep -q 'secrets/a.yaml' "$WORK/sopscalls" || fail 'init asked sops about an age-only envelope'
+  : >"$WORK/sopscalls"
+  rm secrets/pgp.yaml
+  HOME=$STRANGERPQ PATH="$WORK/sopsshim:$PATH" git checkout -- secrets/pgp.yaml
+  grep -q 'secrets/pgp.yaml' "$WORK/sopscalls" ||
+    fail 'a smudge ruled out an envelope with a non-age master key without asking sops'
+)
+# An identity sops fetches by command cannot be matched in advance either.
+git_q clone "$WORK/pqrepo" "$WORK/clone-pqcmd"
+(
+  cd "$WORK/clone-pqcmd"
+  HOME=$STRANGERPQ SOPS_AGE_KEY_CMD="cat '$PQKEYS'" glassine init >/dev/null 2>&1 ||
+    fail 'init failed with SOPS_AGE_KEY_CMD set'
+  grep -q 'tok: pq-demo' secrets/a.yaml || fail 'an identity from SOPS_AGE_KEY_CMD was never tried'
+)
 ok 'keys files are matched against envelope recipients; uncommented ones are still tried'
 
 printf '\nall %d tests passed\n' "$PASS"
