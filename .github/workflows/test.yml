@@ -16,8 +16,12 @@ jobs:
         include:
           - os: ubuntu-latest
             sops_asset: sops-v3.13.1.linux.amd64
+            age_asset: age-v1.4.0-linux-amd64.tar.gz
+            age_sha256: 63d2f666efd5456eff86c956449ecb322f2b6eb6c5a5af4714ebb318650867cd
           - os: macos-latest
             sops_asset: sops-v3.13.1.darwin.arm64
+            age_asset: age-v1.4.0-darwin-arm64.tar.gz
+            age_sha256: 4df1e454ac5385da12332df159e74c1c834cd59aac80dc084d0dcac3a9ce4876
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
@@ -35,6 +39,21 @@ jobs:
           grep " ${ASSET}\$" sops-v3.13.1.checksums.txt | shasum -a 256 -c -
           sudo install -m 0755 "$ASSET" /usr/local/bin/sops
           sops --version
+
+      # age publishes no checksums file; the digests above were recorded from
+      # the v1.4.0 release assets' GitHub sha256 digests.
+      - name: Install age v1.4.0 (checksum-verified)
+        env:
+          ASSET: ${{ matrix.age_asset }}
+          SHA256: ${{ matrix.age_sha256 }}
+        run: |
+          set -euo pipefail
+          curl -fsSLO "https://github.com/FiloSottile/age/releases/download/v1.4.0/$ASSET"
+          echo "${SHA256}  ${ASSET}" | shasum -a 256 -c -
+          mkdir -p "$RUNNER_TEMP/age"
+          tar -xzf "$ASSET" -C "$RUNNER_TEMP/age"
+          echo "$RUNNER_TEMP/age/age" >>"$GITHUB_PATH"
+          "$RUNNER_TEMP/age/age/age-keygen" --version
 
       - name: Lint
         if: runner.os == 'Linux'
