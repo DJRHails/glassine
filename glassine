@@ -593,13 +593,14 @@ creation_rules:
 EOF
 }
 
-# How messages name a recipient: its comment, else the key — cut short, since
-# an age1pq1 key runs to ~1,960 characters.
+# How messages name a recipient: its comment, else the key. A post-quantum
+# key (~1,960 characters) is cut to its head and tail; SSH keys stay whole,
+# since every ssh-ed25519 key shares its first 37 characters.
 recipient_label() { # <key> <comment>
   if [ -n "$2" ]; then
     printf '%s' "$2"
-  elif [ ${#1} -gt 60 ]; then
-    printf '%s…' "${1:0:40}"
+  elif is_pq_recipient "$1"; then
+    printf '%s…%s' "${1:0:24}" "${1:${#1}-12}"
   else
     printf '%s' "$1"
   fi
@@ -659,7 +660,8 @@ ensure_path_rule() { # <file> <glob>
 # age-keygen's default since age 1.4.0) and its ML-KEM-768 + P-256 tagged
 # hardware recipient (age1tagpq1). Everything else glassine accepts —
 # ssh-ed25519, ssh-rsa, X25519 age1… — rests on classical ECC or RSA, and a
-# rule holding any of them is only as strong as that key.
+# rule holding any of them is only as strong as that key. Twin:
+# warn_classical_rules' awk regex — change both together.
 is_pq_recipient() { # <key>
   case "$1" in
   age1pq1* | age1tagpq1*) return 0 ;;
@@ -673,7 +675,8 @@ readonly PQ_HOWTO='ask each reader for an age1pq1 key instead: `age-keygen` (age
 
 # Warn, per rule of a managed .sops.yaml, when it holds any classical
 # recipient: sops wraps the data key to every recipient, so the weakest one
-# sets the rule's strength.
+# sets the rule's strength. Its `age1(tag)?pq1` regex is is_pq_recipient's
+# twin — change both together.
 warn_classical_rules() { # <file>
   sops_yaml_managed "$1" || return 0
   awk -v q="'" '
