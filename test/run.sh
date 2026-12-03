@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 #
-# Integration tests for glassine. Creates throwaway repos and SSH keys under
-# a temp dir; requires git, sops, and ssh-keygen.
+# Integration tests for glassine. Creates throwaway repos, SSH keys and age
+# identities under a temp dir; requires git, sops, ssh-keygen and age-keygen
+# from age >= 1.4.0 (post-quantum keys by default).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -39,6 +40,12 @@ as_host() { # <host> <cmd...>
 }
 
 git_q() { git "$@" >/dev/null 2>&1; }
+
+command -v age-keygen >/dev/null 2>&1 || fail 'age-keygen not on PATH — install age >= 1.4.0'
+case "$(age-keygen 2>/dev/null | grep '^AGE-SECRET-KEY')" in
+AGE-SECRET-KEY-PQ-1*) : ;;
+*) fail 'age-keygen mints classical keys — install age >= 1.4.0' ;;
+esac
 
 # --- fixtures ---------------------------------------------------------------
 
@@ -200,7 +207,7 @@ mkdir -p "$AUTO"
   cd "$AUTO"
   git_q init
   git config user.name test && git config user.email test@example.invalid
-  HOME=$HOME2 glassine init >/dev/null
+  HOME=$HOME2 glassine init --classical >/dev/null
   grep -q 'managed by glassine' .sops.yaml ||
     fail 'init did not bootstrap a managed .sops.yaml'
   grep -qF "$(cut -d' ' -f2 "$HOME2/.ssh/id_ed25519.pub")" .sops.yaml ||
@@ -234,7 +241,7 @@ ok 'protect re-encrypts already-tracked plaintext files'
 ssh-keygen -t ed25519 -N '' -C 'dh@hostc' -f "$WORK/keys/hostc" -q
 (
   cd "$AUTO"
-  HOME=$HOME2 glassine allow "$WORK/keys/hostc.pub" >/dev/null
+  HOME=$HOME2 glassine allow --classical "$WORK/keys/hostc.pub" >/dev/null
   grep -qF "$(cut -d' ' -f2 "$WORK/keys/hostc.pub")" .sops.yaml ||
     fail 'allow did not record the new recipient'
   git cat-file blob :secrets/a.yaml >"$WORK/granted.enc"
@@ -325,14 +332,14 @@ EOF
 chmod +x "$WORK/stub/curl"
 (
   cd "$AUTO"
-  PATH="$WORK/stub:$PATH" HOME=$HOME2 glassine allow github:fakeuser >/dev/null
+  PATH="$WORK/stub:$PATH" HOME=$HOME2 glassine allow --classical github:fakeuser >/dev/null
   [ "$(grep -c 'github:fakeuser' .sops.yaml)" = '2' ] ||
     fail 'allow github: did not record exactly the two supported keys'
   git cat-file blob :secrets/a.yaml >"$WORK/gh.enc"
   as_host hostd sops decrypt --filename-override secrets/a.yaml "$WORK/gh.enc" >/dev/null 2>&1 ||
     fail 'github-imported key cannot decrypt after allow'
   BLOB_T14=$(git rev-parse :secrets/a.yaml)
-  PATH="$WORK/stub:$PATH" HOME=$HOME2 glassine allow github:fakeuser >/dev/null 2>&1
+  PATH="$WORK/stub:$PATH" HOME=$HOME2 glassine allow --classical github:fakeuser >/dev/null 2>&1
   [ "$(grep -c 'github:fakeuser' .sops.yaml)" = '2' ] ||
     fail 'duplicate allow added recipients again'
   [ "$(git rev-parse :secrets/a.yaml)" = "$BLOB_T14" ] ||
@@ -450,7 +457,7 @@ mk_managed() { # <name>
   mkdir -p "$r" && cd "$r"
   git_q init
   git config user.name test && git config user.email test@example.invalid
-  g3 glassine init >/dev/null 2>&1
+  g3 glassine init --classical >/dev/null 2>&1
   g3 glassine protect 'secrets/**' >/dev/null 2>&1
   mkdir -p secrets
   printf 'k1: v1\npad1: x\npad2: x\npad3: x\nk2: v1\n' >secrets/s.yaml
@@ -512,7 +519,7 @@ ssh-keygen -t ed25519 -N '' -C 'dh@late' -f "$WORK/keys/late" -q
 (
   cd "$(mk_managed rotrace)"
   g3 git checkout -qb grantor
-  g3 glassine allow "$WORK/keys/late.pub" >/dev/null 2>&1
+  g3 glassine allow --classical "$WORK/keys/late.pub" >/dev/null 2>&1
   g3 git add -A && g3 git commit -qm 'allow late key'
   g3 git checkout -q -
   printf 'k1: edited\npad1: x\npad2: x\npad3: x\nk2: v1\n' >secrets/s.yaml
@@ -611,7 +618,7 @@ ssh-keygen -t ed25519 -N '' -C 'dh@extra' -f "$WORK/keys/extra" -q
   cd "$(mk_managed rotcipher)"
   rm secrets/s.yaml
   git cat-file blob :secrets/s.yaml >secrets/s.yaml
-  g3 glassine allow "$WORK/keys/extra.pub" >/dev/null 2>&1 ||
+  g3 glassine allow --classical "$WORK/keys/extra.pub" >/dev/null 2>&1 ||
     fail 'allow failed on a ciphertext-worktree repo with a local key'
   git cat-file blob :secrets/s.yaml >"$WORK/rotc.enc"
   grep -qF "$(cut -d' ' -f2 "$WORK/keys/extra.pub")" "$WORK/rotc.enc" ||
@@ -640,7 +647,7 @@ mkdir -p "$WORK/nokeys"
   grep -q 'NOT refreshed' "$WORK/rotk1.err" ||
     fail 'unrotated-but-consistent files were not reported'
 
-  if HOME="$WORK/nokeys" glassine allow "$WORK/keys/late2.pub" >/dev/null 2>"$WORK/rotk2.err"; then
+  if HOME="$WORK/nokeys" glassine allow --classical "$WORK/keys/late2.pub" >/dev/null 2>"$WORK/rotk2.err"; then
     fail 'keyless allow claimed success despite unrotated envelopes'
   fi
   grep -q 'cannot re-encrypt' "$WORK/rotk2.err" ||
@@ -720,9 +727,9 @@ ssh-keygen -t ed25519 -N '' -C 'dh@decoy' -f "$HOME4/.ssh/id_decoy" -q # never a
   mkdir -p "$r" && cd "$r"
   git_q init
   git config user.name test && git config user.email test@example.invalid
-  HOME=$HOME4 glassine init >/dev/null 2>&1
+  HOME=$HOME4 glassine init --classical >/dev/null 2>&1
   HOME=$HOME4 glassine protect 'secrets/**' >/dev/null 2>&1
-  HOME=$HOME4 glassine allow "$HOME4/.ssh/id_github.pub" >/dev/null 2>&1
+  HOME=$HOME4 glassine allow --classical "$HOME4/.ssh/id_github.pub" >/dev/null 2>&1
   mkdir secrets && echo 'k1: scanme' >secrets/s.yaml
   HOME=$HOME4 git add . && HOME=$HOME4 git commit -qm base # encryption needs only public keys
   rm secrets/s.yaml
@@ -753,7 +760,7 @@ ssh-keygen -t ed25519 -N '' -C 'dh@guest' -f "$WORK/keys/guest" -q
   g3 git add . && g3 git commit -qm config
   SECRETS_BLOB=$(git rev-parse :secrets/s.yaml)
 
-  g3 glassine allow --path 'config/**' "$WORK/keys/guest.pub" >/dev/null 2>&1 ||
+  g3 glassine allow --classical --path 'config/**' "$WORK/keys/guest.pub" >/dev/null 2>&1 ||
     fail 'allow --path failed'
   grep -qF '# glob: config/**' .sops.yaml ||
     fail 'scoped rule does not record its glob'
@@ -782,7 +789,7 @@ ok 'allow --path scopes a recipient to a folder and rotates only it'
 ssh-keygen -t ed25519 -N '' -C 'dh@fleet' -f "$WORK/keys/fleet" -q
 (
   cd "$WORK/pathallow"
-  g3 glassine allow "$WORK/keys/fleet.pub" >/dev/null 2>&1 || fail 'global allow failed'
+  g3 glassine allow --classical "$WORK/keys/fleet.pub" >/dev/null 2>&1 || fail 'global allow failed'
   [ "$(grep -cF "$(cut -d' ' -f2 "$WORK/keys/fleet.pub")" .sops.yaml)" = '2' ] ||
     fail 'global allow did not propagate into the scoped rule'
   for f in config/c.yaml secrets/s.yaml; do
@@ -843,7 +850,7 @@ ok 'revoke --path removes scoped access; rules never empty'
 ssh-keygen -t ed25519 -N '' -C 'dh@lost' -f "$WORK/keys/lost" -q
 (
   cd "$WORK/pathallow"
-  g3 glassine allow --path 'nowhere/**' "$WORK/keys/lost.pub" >/dev/null 2>"$WORK/lost.err" ||
+  g3 glassine allow --classical --path 'nowhere/**' "$WORK/keys/lost.pub" >/dev/null 2>"$WORK/lost.err" ||
     fail 'allow --path on an unprotected glob must still succeed'
   grep -q 'matches no glassine-managed files' "$WORK/lost.err" ||
     fail 'no warning for a glob that matches nothing'
@@ -855,7 +862,7 @@ ok 'allow --path warns when the glob matches no managed files'
 (
   cd "$WORK/pathallow"
   BLOB=$(git rev-parse :config/c.yaml)
-  g3 glassine allow --path 'config/**' "$WORK/keys/fleet.pub" >/dev/null 2>&1 || true
+  g3 glassine allow --classical --path 'config/**' "$WORK/keys/fleet.pub" >/dev/null 2>&1 || true
   [ "$(git rev-parse :config/c.yaml)" = "$BLOB" ] ||
     fail 'duplicate scoped allow still rotated'
 )
@@ -1104,16 +1111,16 @@ ok 'init decrypts in place with one sops call per envelope; index and mode agree
 # installs the plaintext and test 52 covers its misses), so this runs on a
 # PATH holding every command but perl.
 
-# A PATH directory linking every command on this PATH except perl.
-noperl_path() {
-  local dir="$WORK/noperl" d f
+# A PATH directory linking every command on this PATH except <command>.
+path_without() { # <command>
+  local dir="$WORK/no-$1" d f
   local -a dirs
   if [ ! -d "$dir" ]; then
     mkdir -p "$dir"
     IFS=: read -ra dirs <<<"$PATH"
     for d in "${dirs[@]}"; do
       for f in "$d"/*; do
-        if [ "${f##*/}" != perl ] && [ -x "$f" ] && [ ! -e "$dir/${f##*/}" ]; then
+        if [ "${f##*/}" != "$1" ] && [ -x "$f" ] && [ ! -e "$dir/${f##*/}" ]; then
           ln -s "$f" "$dir/${f##*/}"
         fi
       done
@@ -1121,6 +1128,7 @@ noperl_path() {
   fi
   printf '%s' "$dir"
 }
+noperl_path() { path_without perl; }
 
 mkdir -p "$WORK/glassineshim"
 REAL_GLASSINE=$(command -v glassine)
@@ -1353,5 +1361,259 @@ git_q clone "$MIXED" "$WORK/clone-filter"
     fail "the filtered refresh left the index disagreeing: $(as_host hosta git status --porcelain)"
 )
 ok 'with perl, one filtered checkout installs plaintext; a cache miss runs the ordinary smudge'
+
+# --- post-quantum defaults (53-59): age1pq1 identities, classical is opt-in ------
+
+# sops' default age keys file under <home>, as sops resolves it with
+# XDG_CONFIG_HOME unset (the suite unsets it).
+keys_file_of() { # <home>
+  case "$OSTYPE" in
+  darwin*) printf '%s/Library/Application Support/sops/age/keys.txt' "$1" ;;
+  *) printf '%s/.config/sops/age/keys.txt' "$1" ;;
+  esac
+}
+pq_of() { age-keygen -y "$1" | grep -m1 '^age1pq1'; } # <keys file>
+# ls rather than stat: stat's mode flag differs between GNU and BSD (macOS).
+# shellcheck disable=SC2012
+mode_of() { ls -ld "$1" | cut -c1-10; } # <path>
+
+# --- 53: init mints a post-quantum identity and bootstraps .sops.yaml with it ---
+# A host with no age identity and no SSH key: init creates one in sops' default
+# keys file (0600 in a 0700 directory) and names it as the only recipient; a
+# second repository on the same host reuses it rather than minting another.
+
+PQHOME="$WORK/pqhome"
+mkdir -p "$PQHOME"
+PQKEYS=$(keys_file_of "$PQHOME")
+pq() { HOME=$PQHOME "$@"; }
+(
+  mkdir -p "$WORK/pqrepo" && cd "$WORK/pqrepo"
+  git_q init
+  git config user.name test && git config user.email test@example.invalid
+  INIT_OUT=$(pq glassine init 2>&1) || fail "init could not bootstrap a post-quantum identity: $INIT_OUT"
+  case "$INIT_OUT" in
+  *'generated a post-quantum age identity'*) : ;;
+  *) fail "init did not report minting an identity: $INIT_OUT" ;;
+  esac
+  [ -f "$PQKEYS" ] || fail 'init did not create the default age keys file'
+  [ "$(mode_of "$PQKEYS")" = '-rw-------' ] || fail "keys file mode is $(mode_of "$PQKEYS")"
+  [ "$(mode_of "${PQKEYS%/*}")" = 'drwx------' ] || fail "keys directory mode is $(mode_of "${PQKEYS%/*}")"
+  [ "$(grep -c '^AGE-SECRET-KEY-PQ-1' "$PQKEYS")" = 1 ] || fail 'init did not write exactly one PQ identity'
+  grep -qF "'$(pq_of "$PQKEYS")'" .sops.yaml || fail 'bootstrapped .sops.yaml does not name the minted key'
+  ! grep -q "'ssh-" .sops.yaml || fail 'the post-quantum bootstrap named an SSH key'
+  pq glassine protect 'secrets/**' >/dev/null 2>&1
+  mkdir secrets && echo 'tok: pq-demo' >secrets/a.yaml
+  pq git add . && pq git commit -qm 'pq base'
+  git cat-file blob :secrets/a.yaml >"$WORK/pq.enc"
+  [ "$(grep -c 'recipient: age1pq1' "$WORK/pq.enc")" = 1 ] || fail 'envelope is not wrapped to the PQ key alone'
+  touch secrets/a.yaml
+  [ -z "$(pq git status --porcelain)" ] || fail 'clean memoisation failed under a PQ identity'
+  pq glassine check 2>"$WORK/pqcheck.err" || fail 'check failed on an all-PQ repository'
+  ! grep -q 'classical-strength' "$WORK/pqcheck.err" || fail 'check called an all-PQ rule classical'
+)
+(
+  mkdir -p "$WORK/pqrepo2" && cd "$WORK/pqrepo2"
+  git_q init
+  pq glassine init >/dev/null 2>&1 || fail 'a second init on the same host failed'
+  [ "$(grep -c '^AGE-SECRET-KEY-PQ-1' "$PQKEYS")" = 1 ] || fail 'a second init minted another identity'
+  grep -qF "'$(pq_of "$PQKEYS")'" .sops.yaml || fail 'a second init did not reuse the existing identity'
+)
+ok 'init mints a 0600 post-quantum identity once and bootstraps .sops.yaml with it'
+
+# --- 54: init takes a PQ identity from SOPS_AGE_KEY_FILE, age-keygen not needed ---
+
+EXTKEYS="$WORK/ext-keys.txt"
+age-keygen -o "$EXTKEYS" 2>/dev/null
+mkdir -p "$WORK/emptyhome"
+(
+  mkdir -p "$WORK/pqext" && cd "$WORK/pqext"
+  git_q init
+  HOME="$WORK/emptyhome" SOPS_AGE_KEY_FILE=$EXTKEYS PATH="$(path_without age-keygen)" \
+    glassine init >/dev/null 2>&1 || fail 'init did not take the identity in SOPS_AGE_KEY_FILE'
+  grep -qF "'$(pq_of "$EXTKEYS")'" .sops.yaml || fail 'init did not name the SOPS_AGE_KEY_FILE identity'
+  [ ! -e "$(keys_file_of "$WORK/emptyhome")" ] || fail 'init minted a key although SOPS_AGE_KEY_FILE held one'
+)
+ok 'init reads an existing PQ identity from SOPS_AGE_KEY_FILE without age-keygen'
+
+# --- 55: minting into a keys file without a trailing newline ----------------------
+# A secret glued onto the last line would make sops reject the whole file. The
+# fixture also starts world-readable: the append must leave it 0600.
+
+NLHOME="$WORK/nlhome"
+NLKEYS=$(keys_file_of "$NLHOME")
+mkdir -p "${NLKEYS%/*}"
+printf '%s' "$(age-keygen -pq=false 2>/dev/null)" >"$NLKEYS"
+chmod 644 "$NLKEYS"
+[ -n "$(tail -c 1 "$NLKEYS")" ] || fail 'fixture: the keys file should lack a trailing newline'
+(
+  mkdir -p "$WORK/pqnl" && cd "$WORK/pqnl"
+  git_q init
+  git config user.name test && git config user.email test@example.invalid
+  HOME=$NLHOME glassine init >/dev/null 2>&1 || fail 'init failed beside a classical-only keys file'
+  [ "$(grep -c '^AGE-SECRET-KEY-' "$NLKEYS")" = 2 ] || fail 'the minted identity was glued onto the last line'
+  [ "$(mode_of "$NLKEYS")" = '-rw-------' ] || fail 'appending a secret left the keys file readable by others'
+  HOME=$NLHOME glassine protect 'secrets/**' >/dev/null 2>&1
+  mkdir secrets && echo 'nl: ok' >secrets/n.yaml
+  HOME=$NLHOME git add . && HOME=$NLHOME git commit -qm nl
+  rm secrets/n.yaml && HOME=$NLHOME git checkout -- secrets/n.yaml
+  grep -q 'nl: ok' secrets/n.yaml || fail 'sops could not use the appended keys file'
+)
+ok 'init appends a PQ identity after a missing trailing newline and tightens the mode'
+
+# --- 56: no way to a PQ identity fails cleanly; --classical keeps SSH bootstrap ----
+
+NOAGEHOME="$WORK/noagehome"
+mkdir -p "$NOAGEHOME/.ssh" "$WORK/oldage"
+ssh-keygen -t ed25519 -N '' -C 'dh@noage' -f "$NOAGEHOME/.ssh/id_ed25519" -q
+cat >"$WORK/oldage/age-keygen" <<EOF
+#!/usr/bin/env bash
+# Stand-in for age < 1.4.0, which mints classical X25519 keys by default.
+exec "$(command -v age-keygen)" -pq=false "\$@"
+EOF
+chmod +x "$WORK/oldage/age-keygen"
+(
+  mkdir -p "$WORK/noage" && cd "$WORK/noage"
+  git_q init
+  if HOME=$NOAGEHOME PATH="$(path_without age-keygen)" glassine init >/dev/null 2>"$WORK/noage.err"; then
+    fail 'init without age and without --classical succeeded'
+  fi
+  grep -q 'install age >= 1.4.0' "$WORK/noage.err" || fail "no install hint: $(cat "$WORK/noage.err")"
+  grep -q -- '--classical' "$WORK/noage.err" || fail 'the failure does not mention --classical'
+  [ ! -e .sops.yaml ] || fail 'a failed init still wrote .sops.yaml'
+  [ -z "$(git config filter.glassine.clean || true)" ] || fail 'a failed init still wired the filters'
+  if HOME=$NOAGEHOME PATH="$WORK/oldage:$PATH" glassine init >/dev/null 2>"$WORK/oldage.err"; then
+    fail 'init accepted an age-keygen that mints classical keys'
+  fi
+  grep -q 'age < 1.4.0' "$WORK/oldage.err" || fail "old age-keygen not diagnosed: $(cat "$WORK/oldage.err")"
+  [ ! -e "$(keys_file_of "$NOAGEHOME")" ] || fail 'an old age-keygen left a classical identity behind'
+  HOME=$NOAGEHOME PATH="$(path_without age-keygen)" glassine init --classical >/dev/null 2>"$WORK/cl-init.err" ||
+    fail 'init --classical failed'
+  grep -qF "$(cut -d' ' -f2 "$NOAGEHOME/.ssh/id_ed25519.pub")" .sops.yaml ||
+    fail 'init --classical did not bootstrap from the SSH key'
+  grep -q 'WARNING: --classical' "$WORK/cl-init.err" || fail 'init --classical did not warn'
+)
+ok 'init without a PQ identity or age >= 1.4.0 fails and writes nothing; --classical bootstraps SSH'
+
+# --- 57: allow refuses classical recipients; takes age1pq1 literals and files -----
+
+ALICE="$WORK/alice-keys.txt" BOB="$WORK/bob-keys.txt" CAROL="$WORK/carol-keys.txt"
+X25519="$WORK/x25519-keys.txt"
+for k in "$ALICE" "$BOB" "$CAROL"; do age-keygen -o "$k" 2>/dev/null; done
+age-keygen -pq=false -o "$X25519" 2>/dev/null
+age-keygen -y "$BOB" >"$WORK/bob.pub.txt"
+mkdir -p "$WORK/curlrec"
+cat >"$WORK/curlrec/curl" <<EOF
+#!/usr/bin/env bash
+echo called >>"$WORK/curlcalls"
+cat '$WORK/keys/hostd.pub'
+EOF
+chmod +x "$WORK/curlrec/curl"
+(
+  cd "$WORK/pqrepo"
+  cp .sops.yaml "$WORK/pq-before.yaml"
+  : >"$WORK/curlcalls"
+  for r in "$(cut -d' ' -f1-2 "$WORK/keys/hostc.pub")" "$WORK/keys/hostc.pub" \
+    "$(age-keygen -y "$X25519")" "$X25519" github:fakeuser; do
+    if PATH="$WORK/curlrec:$PATH" pq glassine allow "$r" >/dev/null 2>"$WORK/refuse.err"; then
+      fail "allow took a classical recipient without --classical: $r"
+    fi
+    for want in refusing --classical age1pq1; do
+      grep -q -- "$want" "$WORK/refuse.err" ||
+        fail "refusal of $r lacks '$want': $(cat "$WORK/refuse.err")"
+    done
+  done
+  cmp -s .sops.yaml "$WORK/pq-before.yaml" || fail 'a refused allow still edited .sops.yaml'
+  [ ! -s "$WORK/curlcalls" ] || fail 'a refused github: allow still fetched keys'
+  pq glassine allow "$(pq_of "$ALICE")" >/dev/null 2>&1 || fail 'allow refused a literal age1pq1 key'
+  pq glassine allow "$WORK/bob.pub.txt" >/dev/null 2>&1 || fail 'allow refused an age recipients file'
+  pq glassine allow "$CAROL" >"$WORK/carol.out" 2>&1 || fail 'allow refused an age-keygen identity file'
+  ! grep -q 'AGE-SECRET-KEY' .sops.yaml "$WORK/carol.out" || fail 'allow echoed secret key material'
+  git cat-file blob :secrets/a.yaml >"$WORK/pqallow.enc"
+  for k in "$ALICE" "$BOB" "$CAROL"; do
+    HOME="$WORK/emptyhome" SOPS_AGE_KEY_FILE=$k \
+      sops decrypt --filename-override secrets/a.yaml "$WORK/pqallow.enc" >/dev/null 2>&1 ||
+      fail "allowed PQ key $k cannot decrypt"
+  done
+  pq glassine check 2>"$WORK/pqcheck2.err" || fail 'check failed after PQ allows'
+  ! grep -q 'classical-strength' "$WORK/pqcheck2.err" || fail 'check called an all-PQ rule classical'
+  pq git add -A && pq git commit -qm 'allow alice, bob, carol'
+)
+ok 'allow refuses ssh, X25519 and github: recipients; takes age1pq1 literals, recipients and identity files'
+
+# --- 58: --classical opts in loudly; check/status/revoke report mixed rules -------
+
+(
+  cd "$WORK/pqrepo"
+  pq glassine allow --classical "$WORK/keys/hostc.pub" >/dev/null 2>"$WORK/cl.err" ||
+    fail 'allow --classical failed'
+  grep -q 'WARNING: --classical' "$WORK/cl.err" || fail 'allow --classical did not warn'
+  grep -qF "$(cut -d' ' -f2 "$WORK/keys/hostc.pub")" .sops.yaml || fail 'allow --classical did not record the key'
+  pq glassine check 2>"$WORK/clcheck.err" || fail 'a classical-strength rule made check fatal'
+  grep -qxF 'glassine: rule catch-all is classical-strength: 1 classical recipient; revoke it once every reader has an age1pq1 key' \
+    "$WORK/clcheck.err" || fail "check did not flag the mixed catch-all: $(cat "$WORK/clcheck.err")"
+  pq glassine status >/dev/null 2>"$WORK/clstatus.err"
+  grep -q 'rule catch-all is classical-strength' "$WORK/clstatus.err" || fail 'status did not flag the mixed rule'
+  pq glassine allow --path 'config/**' --classical "$WORK/keys/hostd.pub" >/dev/null 2>&1 ||
+    fail 'allow --path --classical failed'
+  pq glassine check 2>"$WORK/clcheck2.err" || fail 'check failed on a mixed scoped rule'
+  grep -qF "rule 'config/**' is classical-strength: 2 classical recipients; revoke them" "$WORK/clcheck2.err" ||
+    fail "check did not flag the scoped rule by its glob: $(cat "$WORK/clcheck2.err")"
+  pq glassine revoke dh@hostd >/dev/null 2>"$WORK/rv1.err" || fail 'revoke dh@hostd failed'
+  grep -q 'classical-strength: 1 classical recipient' "$WORK/rv1.err" ||
+    fail 'revoke did not say classical recipients remain'
+  pq glassine revoke dh@hostc >/dev/null 2>"$WORK/rv2.err" || fail 'revoke dh@hostc failed'
+  ! grep -q 'classical-strength' "$WORK/rv2.err" || fail 'revoke reported classical recipients after the last'
+  pq glassine check 2>"$WORK/clcheck3.err" || fail 'check failed after revoking the classical keys'
+  ! grep -q 'classical-strength' "$WORK/clcheck3.err" || fail 'check still flags rules after the revokes'
+  pq git add -A && pq git commit -qm 'classical keys came and went'
+)
+ok '--classical warns; check/status flag each mixed rule; revoke says what classical access remains'
+
+# --- 59: an age keys file is matched against envelopes, not tried blindly ---------
+# A host whose keys file opens nothing must not pay a sops call per envelope —
+# not in init's refresh, not in a smudge. The owner's keys file decrypts with
+# one call per envelope; the same identity with its `# public key:` comments
+# stripped can no longer be matched, so sops is asked (and still succeeds).
+
+STRANGERPQ="$WORK/strangerpq"
+mkdir -p "$(dirname "$(keys_file_of "$STRANGERPQ")")"
+age-keygen -o "$(keys_file_of "$STRANGERPQ")" 2>/dev/null
+git_q clone "$WORK/pqrepo" "$WORK/clone-pqstranger"
+(
+  cd "$WORK/clone-pqstranger"
+  : >"$WORK/sopscalls"
+  INIT_OUT=$(HOME=$STRANGERPQ PATH="$WORK/sopsshim:$PATH" glassine init 2>&1) ||
+    fail "init failed on a host whose keys file opens nothing: $INIT_OUT"
+  [ ! -s "$WORK/sopscalls" ] || fail "init made $(wc -l <"$WORK/sopscalls") sops call(s) its keys file could not win"
+  case "$INIT_OUT" in
+  *'still ciphertext'*': secrets/a.yaml'*) : ;;
+  *) fail "init did not list the unopenable envelope: $INIT_OUT" ;;
+  esac
+  rm secrets/a.yaml
+  HOME=$STRANGERPQ PATH="$WORK/sopsshim:$PATH" git checkout -- secrets/a.yaml
+  [ ! -s "$WORK/sopscalls" ] || fail 'a smudge paid a sops call the keys file could not win'
+  grep -q 'ENC\[AES256_GCM' secrets/a.yaml || fail 'the smudge altered an unopenable envelope'
+)
+git_q clone "$WORK/pqrepo" "$WORK/clone-pqowner"
+(
+  cd "$WORK/clone-pqowner"
+  ENVELOPES=$(git ls-files -z secrets | xargs -0 grep -lF 'ENC[AES256_GCM' -- | wc -l | tr -d ' ')
+  : >"$WORK/sopscalls"
+  INIT_OUT=$(HOME=$PQHOME PATH="$WORK/sopsshim:$PATH" glassine init 2>&1) || fail "owner init failed: $INIT_OUT"
+  [ "$(grep -c '^decrypt ' "$WORK/sopscalls")" = "$ENVELOPES" ] ||
+    fail "owner init ran $(grep -c '^decrypt ' "$WORK/sopscalls") decrypts for $ENVELOPES envelopes"
+  grep -q 'tok: pq-demo' secrets/a.yaml || fail 'the matching keys file did not decrypt'
+  [ -z "$(pq git status --porcelain)" ] || fail 'owner init left the index disagreeing'
+)
+BLINDHOME="$WORK/blindhome"
+mkdir -p "$(dirname "$(keys_file_of "$BLINDHOME")")"
+grep -v '^#' "$PQKEYS" >"$(keys_file_of "$BLINDHOME")"
+git_q clone "$WORK/pqrepo" "$WORK/clone-pqblind"
+(
+  cd "$WORK/clone-pqblind"
+  HOME=$BLINDHOME glassine init >/dev/null 2>&1 || fail 'init failed with an uncommented keys file'
+  grep -q 'tok: pq-demo' secrets/a.yaml || fail 'an uncommented keys file was wrongly ruled out'
+)
+ok 'keys files are matched against envelope recipients; uncommented ones are still tried'
 
 printf '\nall %d tests passed\n' "$PASS"

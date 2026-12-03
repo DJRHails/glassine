@@ -10,7 +10,7 @@
 # https://github.com/DJRHails/glassine
 set -euo pipefail
 
-readonly VERSION='0.9.0'
+readonly VERSION='0.10.0'
 
 GLASSINE_TMPDIR=''
 
@@ -96,7 +96,7 @@ is_binary() { # <file>
 # that decrypts is pinned as `git config glassine.identity`, which
 # maybe_export_identity turns into the fast path for every later call.
 decrypt_to() { # <src> <dst> <repo-relative-path>
-  if sops decrypt --filename-override "$3" "$1" >"$2" 2>/dev/null; then
+  if sops_may_open "$1" && sops decrypt --filename-override "$3" "$1" >"$2" 2>/dev/null; then
     return 0
   fi
   local pub key material
@@ -137,10 +137,12 @@ maybe_export_identity() {
 # True when some decryption identity is plausibly available: an explicit env
 # var (maybe_export_identity has already turned glassine.identity into one —
 # main runs it before dispatching any command), a default SSH key, an age
-# keys.txt in either the macOS or XDG location, or any SSH key pair in ~/.ssh
-# (decrypt_to scans those against each envelope's recipients).
+# keys file holding an identity, or any SSH key pair in ~/.ssh (decrypt_to
+# scans those against each envelope's recipients).
 has_identity() {
   has_blind_identity && return 0
+  load_age_keys
+  [ "$AGE_KEYS_IDENTITIES" -eq 0 ] || return 0
   local pub
   for pub in "$HOME"/.ssh/*.pub; do
     if [ -f "$pub" ] && [ -f "${pub%.pub}" ]; then
@@ -150,28 +152,101 @@ has_identity() {
   return 1
 }
 
-# The identities sops resolves on its own — an env var, a default-named SSH
-# key, an age keys.txt. Which envelopes THEY open cannot be read off the
-# envelope (an age key's recipient is not ssh material), so a caller that
-# wants to know up front must treat every envelope as openable when one of
-# these is present; only the ~/.ssh pair scan (decrypt_to) is decidable in
-# advance, by the recipient material an envelope carries verbatim.
+# The age keys files sops reads, and what they say about themselves. sops
+# reads SOPS_AGE_KEY_FILE AND its default file, never one instead of the
+# other; the default is os.UserConfigDir()/sops/age/keys.txt, except that
+# sops honours XDG_CONFIG_HOME on macOS too (age/keysource.go,
+# getUserConfigDir, v3.13.3). age-keygen writes a `# public key: age1…`
+# comment above every identity it mints, so a file whose identities all carry
+# one names exactly the recipients it can open — matchable against an
+# envelope like a ~/.ssh *.pub. A file with an identity the comments don't
+# cover (hand-written, a plugin identity) is blind: anything may open.
+# Read with builtins only: this runs once per filter process.
+AGE_KEYS_LOADED=0
+DEFAULT_AGE_KEYS_FILE=''
+AGE_KEYS_FILES=()
+AGE_KEYS_PUBS=()
+AGE_KEYS_IDENTITIES=0
+AGE_KEYS_BLIND=0
+load_age_keys() {
+  [ "$AGE_KEYS_LOADED" = 0 ] || return 0
+  AGE_KEYS_LOADED=1
+  case "$OSTYPE" in
+  darwin*) DEFAULT_AGE_KEYS_FILE=${XDG_CONFIG_HOME:-$HOME/Library/Application Support} ;;
+  *) DEFAULT_AGE_KEYS_FILE=${XDG_CONFIG_HOME:-$HOME/.config} ;;
+  esac
+  DEFAULT_AGE_KEYS_FILE="$DEFAULT_AGE_KEYS_FILE/sops/age/keys.txt"
+  AGE_KEYS_FILES=()
+  AGE_KEYS_PUBS=()
+  AGE_KEYS_IDENTITIES=0
+  AGE_KEYS_BLIND=0
+  [ -z "${SOPS_AGE_KEY_FILE:-}" ] || AGE_KEYS_FILES+=("$SOPS_AGE_KEY_FILE")
+  AGE_KEYS_FILES+=("$DEFAULT_AGE_KEYS_FILE")
+  local f line ids pubs
+  for f in "${AGE_KEYS_FILES[@]}"; do
+    if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+      continue
+    fi
+    ids=0 pubs=0
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+      '# public key: age1'*)
+        line=${line#'# public key: '}
+        AGE_KEYS_PUBS+=("${line%%[[:space:]]*}")
+        pubs=$((pubs + 1))
+        ;;
+      AGE-*) ids=$((ids + 1)) ;;
+      esac
+    done <"$f"
+    AGE_KEYS_IDENTITIES=$((AGE_KEYS_IDENTITIES + ids))
+    [ "$ids" -le "$pubs" ] || AGE_KEYS_BLIND=1
+  done
+}
+
+# The identities sops resolves on its own whose reach cannot be read off an
+# envelope — an SSH key from the env or a default path (ssh-ed25519 material
+# is matchable, but sops tries these unasked), an inline or command-supplied
+# age key, an age keys file with uncommented identities. A caller that wants
+# to know up front must treat every envelope as openable when one of these is
+# present. The rest — ~/.ssh pairs (decrypt_to's scan) and commented age keys
+# files — are decidable in advance by the recipient an envelope carries
+# verbatim.
 has_blind_identity() {
-  [ -n "${SOPS_AGE_SSH_PRIVATE_KEY_FILE:-}" ] && return 0
-  [ -n "${SOPS_AGE_KEY:-}${SOPS_AGE_KEY_FILE:-}${SOPS_AGE_KEY_CMD:-}" ] && return 0
+  [ -n "${SOPS_AGE_SSH_PRIVATE_KEY_FILE:-}${SOPS_AGE_SSH_PRIVATE_KEY_CMD:-}" ] && return 0
+  [ -n "${SOPS_AGE_KEY:-}${SOPS_AGE_KEY_CMD:-}" ] && return 0
   [ -f "$HOME/.ssh/id_ed25519" ] || [ -f "$HOME/.ssh/id_rsa" ] && return 0
-  [ -f "$HOME/Library/Application Support/sops/age/keys.txt" ] && return 0
-  [ -f "${XDG_CONFIG_HOME:-$HOME/.config}/sops/age/keys.txt" ] && return 0
-  return 1
+  load_age_keys
+  [ "$AGE_KEYS_BLIND" = 1 ]
+}
+
+# Every non-age master key sops records (pgp, kms, gcp_kms, hckms, azure_kv,
+# hc_vault) carries a `created_at` field and age keys never do
+# (stores/stores.go, v3.13.3), so an envelope without the word is age-only.
+# A plaintext YAML/JSON key of that name false-matches — harmlessly, it only
+# means one more sops call.
+readonly NON_AGE_MARK='created_at'
+
+# False only when sops' own identity resolution provably opens nothing in
+# <envelope>: no blind identity, no non-age master key, and none of the age
+# keys files' public keys among its recipients. decrypt_to then skips straight
+# to the ~/.ssh scan instead of paying a sops call that must fail.
+sops_may_open() { # <envelope>
+  has_blind_identity && return 0
+  local pattern=$NON_AGE_MARK pub
+  if [ ${#AGE_KEYS_PUBS[@]} -gt 0 ]; then
+    for pub in "${AGE_KEYS_PUBS[@]}"; do pattern="$pattern|$pub"; done
+  fi
+  LC_ALL=C grep -aqE -- "$pattern" "$1"
 }
 
 # Split a NUL-separated envelope list into the ones some identity here can
 # open (<openable>) and the rest (<opaque>). With a blind identity present
 # everything is openable as far as we can tell. Otherwise an envelope is
-# openable iff it names a ~/.ssh key pair's public material — one fixed-string
-# grep over the whole list, the same match decrypt_to makes per file. Any
-# fault in the split (a grep error dropping files) falls back to "all
-# openable", the behaviour before the split existed.
+# openable iff it names a ~/.ssh key pair's public material or an age keys
+# file's public key (or holds a non-age master key) — one fixed-string grep
+# over the whole list, the same match decrypt_to makes per file. Any fault in
+# the split (a grep error dropping files) falls back to "all openable", the
+# behaviour before the split existed.
 partition_openable() { # <envelopes> <openable> <opaque>
   local envelopes=$1 openable=$2 opaque=$3
   : >"$openable"
@@ -182,7 +257,10 @@ partition_openable() { # <envelopes> <openable> <opaque>
     return 0
   fi
   local materials="$GLASSINE_TMPDIR/materials" pub key material
-  : >"$materials"
+  printf '%s\n' "$NON_AGE_MARK" >"$materials"
+  if [ ${#AGE_KEYS_PUBS[@]} -gt 0 ]; then
+    printf '%s\n' "${AGE_KEYS_PUBS[@]}" >>"$materials"
+  fi
   for pub in "$HOME"/.ssh/*.pub; do
     key=${pub%.pub}
     [ -f "$pub" ] || continue
@@ -191,10 +269,6 @@ partition_openable() { # <envelopes> <openable> <opaque>
     [ -n "$material" ] || continue
     printf '%s\n' "$material" >>"$materials"
   done
-  if [ ! -s "$materials" ]; then
-    cat "$envelopes" >"$opaque"
-    return 0
-  fi
   # grep exits 1 when a batch has no match (-l) or every file matches (-L);
   # xargs folds that into 123 — neither is a fault, so judge by the counts.
   xargs -0 grep -laF --null -f "$materials" -- <"$envelopes" >"$openable" || true
@@ -519,12 +593,24 @@ creation_rules:
 EOF
 }
 
+# How messages name a recipient: its comment, else the key — cut short, since
+# an age1pq1 key runs to ~1,960 characters.
+recipient_label() { # <key> <comment>
+  if [ -n "$2" ]; then
+    printf '%s' "$2"
+  elif [ ${#1} -gt 60 ]; then
+    printf '%s…' "${1:0:40}"
+  else
+    printf '%s' "$1"
+  fi
+}
+
 # Append one recipient under <glob>'s rule (the catch-all for ''). Returns 1
 # on duplicate within that rule.
 add_recipient() { # <file> <key> <comment> <glob>
   local file=$1 key=$2 comment=$3 glob=$4 tmp
   if rule_has_key "$file" "$glob" "$key"; then
-    warn "already a recipient${glob:+ of $glob}: ${comment:-$key}"
+    warn "already a recipient${glob:+ of $glob}: $(recipient_label "$key" "$comment")"
     return 1
   fi
   ensure_tmpdir
@@ -569,8 +655,82 @@ ensure_path_rule() { # <file> <glob>
   printf 'glassine: new scoped rule for %s (seeded with the repo-wide recipients)\n' "$glob"
 }
 
+# Post-quantum recipients: age's native ML-KEM-768 + X25519 hybrid (age1pq1,
+# age-keygen's default since age 1.4.0) and its ML-KEM-768 + P-256 tagged
+# hardware recipient (age1tagpq1). Everything else glassine accepts —
+# ssh-ed25519, ssh-rsa, X25519 age1… — rests on classical ECC or RSA, and a
+# rule holding any of them is only as strong as that key.
+is_pq_recipient() { # <key>
+  case "$1" in
+  age1pq1* | age1tagpq1*) return 0 ;;
+  *) return 1 ;;
+  esac
+}
+
+# The backticks are message text, not command substitution.
+# shellcheck disable=SC2016
+readonly PQ_HOWTO='ask each reader for an age1pq1 key instead: `age-keygen` (age >= 1.4.0) mints one into a keys file — they share its `# public key: age1pq1…` line (or `age-keygen -y keys.txt`), and you run `glassine allow <age1pq1… | file>`. To grant classical access anyway, pass --classical.'
+
+# Warn, per rule of a managed .sops.yaml, when it holds any classical
+# recipient: sops wraps the data key to every recipient, so the weakest one
+# sets the rule's strength.
+warn_classical_rules() { # <file>
+  sops_yaml_managed "$1" || return 0
+  awk -v q="'" '
+    function flush() {
+      if (name != "" && n > 0)
+        printf "glassine: rule %s is classical-strength: %d classical recipient%s; revoke %s once every reader has an age1pq1 key\n",
+          name, n, (n == 1 ? "" : "s"), (n == 1 ? "it" : "them")
+      n = 0
+    }
+    /^  - path_regex:/ {
+      flush()
+      name = "(unnamed)"
+      if (match($0, /# glob: /)) name = q substr($0, RSTART + 8) q
+      next
+    }
+    /^  - key_groups:/ { flush(); name = "catch-all"; next }
+    $0 ~ ("^[[:space:]]+- " q "(ssh-(ed25519|rsa) |age1)") && $0 !~ ("- " q "age1(tag)?pq1") { n++ }
+    END { flush() }
+  ' "$1" >&2
+}
+
+# Recipients in a key file, as "key<TAB>comment" lines: an SSH .pub, an age
+# recipients file (`age1…` per line, e.g. `age-keygen -y` output), or an age
+# identity file, read for the `# public key: age1…` comments age-keygen
+# writes — its secret lines are skipped, never echoed.
+resolve_key_file() { # <file>
+  local file=$1 line t b _rest found=0
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in
+    '# public key: age1'*)
+      read -r t _rest <<<"${line#'# public key: '}"
+      printf '%s\t%s\n' "$t" "$file"
+      found=1
+      ;;
+    '' | '#'* | AGE-SECRET-KEY-* | AGE-PLUGIN-*) ;;
+    ssh-ed25519\ * | ssh-rsa\ *)
+      read -r t b _rest <<<"$line"
+      printf '%s %s\t%s\n' "$t" "$b" "${_rest:-$file}"
+      found=1
+      ;;
+    age1*)
+      read -r t _rest <<<"$line"
+      printf '%s\t%s\n' "$t" "${_rest:-$file}"
+      found=1
+      ;;
+    *)
+      read -r t _rest <<<"$line"
+      die "unsupported key type '$t' in $file (accepted: age1pq1…; with --classical also ssh-ed25519, ssh-rsa, age1…)"
+      ;;
+    esac
+  done <"$file"
+  [ "$found" -eq 1 ] || die "no recipients in $file"
+}
+
 # Resolve one allow argument into "key<TAB>comment" lines on stdout.
-# Accepts a literal key, a path to a .pub file, or github:<user>.
+# Accepts a literal key, a key file (see resolve_key_file), or github:<user>.
 resolve_recipients() { # <arg>
   local arg=$1 t b _rest user found=0
   case "$arg" in
@@ -592,15 +752,12 @@ resolve_recipients() { # <arg>
     printf '%s %s\t%s\n' "$t" "$b" "${_rest:-}"
     ;;
   age1*)
-    printf '%s\t\n' "$arg"
+    read -r t _rest <<<"$arg"
+    printf '%s\t%s\n' "$t" "${_rest:-}"
     ;;
   *)
     [ -f "$arg" ] || die "not a key, key file, or github:<user>: $arg"
-    read -r t b _rest <"$arg"
-    case "$t" in
-    ssh-ed25519 | ssh-rsa) printf '%s %s\t%s\n' "$t" "$b" "${_rest:-$arg}" ;;
-    *) die "unsupported key type '$t' in $arg (age accepts ssh-ed25519 and ssh-rsa)" ;;
-    esac
+    resolve_key_file "$arg"
     ;;
   esac
 }
@@ -632,8 +789,23 @@ rotate_glob() { # <glob>
   cmd_rotate "${files[@]}"
 }
 
-cmd_allow() { # [--path <glob>] <key | path/to/key.pub | github:user>...
-  local path_glob=''
+# Refuse classical recipients unless --classical opted in, before anything is
+# written: every refused key is named, with the way to a post-quantum one.
+screen_recipients() { # <recips-file> <classical 0|1>
+  local key comment refused=''
+  while IFS=$'\t' read -r key comment; do
+    is_pq_recipient "$key" || refused="$refused $(recipient_label "$key" "$comment")"
+  done <"$1"
+  [ -n "$refused" ] || return 0
+  if [ "$2" = 1 ]; then
+    warn "WARNING: --classical: granting recipients that are not post-quantum:$refused — every rule holding them is classical-strength"
+    return 0
+  fi
+  die "refusing classical recipient(s):$refused — ssh-ed25519, ssh-rsa and X25519 age1… keys are not post-quantum, and a rule is only as strong as its weakest recipient; $PQ_HOWTO"
+}
+
+cmd_allow() { # [--path <glob>] [--classical] <age1pq1… | key file | github:user>...
+  local path_glob='' classical=0
   while [ $# -gt 0 ]; do
     case "$1" in
     --path)
@@ -641,10 +813,14 @@ cmd_allow() { # [--path <glob>] <key | path/to/key.pub | github:user>...
       path_glob=$2
       shift 2
       ;;
+    --classical)
+      classical=1
+      shift
+      ;;
     *) break ;;
     esac
   done
-  [ $# -gt 0 ] || die 'usage: glassine allow [--path <glob>] <ssh-pubkey | key-file.pub | github:user>...'
+  [ $# -gt 0 ] || die 'usage: glassine allow [--path <glob>] [--classical] <age1pq1… | key file | github:user>...'
   local root
   root=$(git rev-parse --show-toplevel 2>/dev/null) || die 'not inside a git repository'
   need_sops
@@ -653,9 +829,16 @@ cmd_allow() { # [--path <glob>] <key | path/to/key.pub | github:user>...
   local recips="$GLASSINE_TMPDIR/recips" arg
   : >"$recips"
   for arg in "$@"; do
+    case "$arg" in
+    github:*)
+      [ "$classical" = 1 ] ||
+        die "refusing $arg: GitHub only publishes SSH keys, which are not post-quantum; $PQ_HOWTO"
+      ;;
+    esac
     resolve_recipients "$arg" >>"$recips"
   done
   [ -s "$recips" ] || die 'no recipients resolved'
+  screen_recipients "$recips" "$classical"
 
   local sops_yaml="$root/.sops.yaml"
   if [ ! -f "$sops_yaml" ]; then
@@ -672,12 +855,12 @@ cmd_allow() { # [--path <glob>] <key | path/to/key.pub | github:user>...
   while IFS=$'\t' read -r key comment; do
     if [ -n "$path_glob" ]; then
       if add_recipient "$sops_yaml" "$key" "$comment" "$path_glob"; then
-        printf 'glassine: allowed %s for %s\n' "${comment:-$key}" "$path_glob"
+        printf 'glassine: allowed %s for %s\n' "$(recipient_label "$key" "$comment")" "$path_glob"
         added=$((added + 1))
       fi
     else
       if add_recipient "$sops_yaml" "$key" "$comment" ''; then
-        printf 'glassine: allowed %s\n' "${comment:-$key}"
+        printf 'glassine: allowed %s\n' "$(recipient_label "$key" "$comment")"
         added=$((added + 1))
         # Scoped rules stay a superset of the repo-wide set: a global grant
         # reaches every scoped rule too (duplicates are silently fine).
@@ -687,6 +870,7 @@ cmd_allow() { # [--path <glob>] <key | path/to/key.pub | github:user>...
       fi
     fi
   done <"$recips"
+  warn_classical_rules "$sops_yaml"
 
   if [ "$added" -gt 0 ]; then
     if [ -n "$path_glob" ]; then
@@ -752,6 +936,7 @@ cmd_revoke() { # [--path <glob>] <pattern>
   cat "$tmp" >"$sops_yaml"
   printf 'glassine: revoked %d recipient(s) matching %s%s\n' \
     "$(cat "$counts")" "$pattern" "${path_glob:+ from $path_glob}"
+  warn_classical_rules "$sops_yaml"
 
   if [ -n "$path_glob" ]; then
     rotate_glob "$path_glob"
@@ -974,10 +1159,116 @@ refresh_jobs() {
   printf '%s' "$jobs"
 }
 
-cmd_init() {
+# This host's post-quantum recipient, into PQ_RECIPIENT (and the keys file it
+# came from into PQ_SOURCE): the first age1pq1 key among sops' age keys
+# files. `age-keygen -y` derives it where it can read the file (age >= 1.4.0);
+# otherwise the `# public key:` comments age-keygen writes stand in.
+PQ_RECIPIENT=''
+PQ_SOURCE=''
+find_pq_recipient() {
+  load_age_keys
+  local f r
+  for f in "${AGE_KEYS_FILES[@]}"; do
+    [ -f "$f" ] || continue
+    r=''
+    if command -v age-keygen >/dev/null 2>&1; then
+      r=$(age-keygen -y "$f" 2>/dev/null | grep -m1 '^age1pq1' || true)
+    fi
+    [ -n "$r" ] || r=$(sed -n 's/^# public key: \(age1pq1[0-9a-z]*\).*$/\1/p' "$f" | head -1)
+    if [ -n "$r" ]; then
+      PQ_RECIPIENT=$r
+      PQ_SOURCE=$f
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Mint a post-quantum identity and append it to sops' default keys file
+# (created 0600 in a 0700 directory). Returns 1 without age-keygen, 2 when
+# age-keygen mints classical X25519 keys (age < 1.4.0); nothing is written
+# either way. A keys file not ending in a newline gets one first — a secret
+# glued onto its last line would make sops reject the whole file.
+mint_pq_identity() {
+  command -v age-keygen >/dev/null 2>&1 || return 1
+  ensure_tmpdir
+  local fresh="$GLASSINE_TMPDIR/pq_identity" file=$DEFAULT_AGE_KEYS_FILE
+  (umask 077 && age-keygen >"$fresh" 2>/dev/null) || return 1
+  if ! grep -q '^AGE-SECRET-KEY-PQ-1' "$fresh"; then
+    rm -f -- "$fresh"
+    return 2
+  fi
+  [ -d "${file%/*}" ] || (umask 077 && mkdir -p -- "${file%/*}") ||
+    die "cannot create ${file%/*} for the new age identity"
+  if [ -s "$file" ] && [ -n "$(tail -c 1 -- "$file")" ]; then
+    printf '\n' >>"$file"
+  fi
+  (umask 077 && cat -- "$fresh" >>"$file") || die "cannot write the new age identity to $file"
+  chmod 600 -- "$file"
+  rm -f -- "$fresh"
+  AGE_KEYS_LOADED=0 # the keys file just changed under the cached reading
+  find_pq_recipient || die "minted an age identity into $file but cannot read its age1pq1 recipient back"
+}
+
+# init's default bootstrap needs a post-quantum identity; settle that before
+# init touches anything, so a host that can have none fails cleanly.
+ensure_pq_identity() {
+  find_pq_recipient && return 0
+  local rc=0 looked
+  looked=$(printf '%s, ' "${AGE_KEYS_FILES[@]}")
+  looked=${looked%, }
+  mint_pq_identity || rc=$?
+  case "$rc" in
+  0) printf "glassine: generated a post-quantum age identity in %s — back it up: until you allow another key it is the only one that opens this repository's secrets\n" "$PQ_SOURCE" ;;
+  2) die "no age1pq1 identity in $looked, and this age-keygen mints classical X25519 keys (age < 1.4.0) — install age >= 1.4.0 (brew install age, or https://github.com/FiloSottile/age/releases) and re-run, or pass --classical to bootstrap from this host's SSH key (not post-quantum)" ;;
+  *) die "no age1pq1 identity in $looked, and age-keygen is not installed — install age >= 1.4.0 (brew install age, or https://github.com/FiloSottile/age/releases) and re-run, or pass --classical to bootstrap from this host's SSH key (not post-quantum)" ;;
+  esac
+}
+
+# Create a managed .sops.yaml naming this host: its post-quantum age key, or
+# with --classical its SSH key as before.
+bootstrap_sops_yaml() { # <root> <classical 0|1>
+  local sops_yaml="$1/.sops.yaml"
+  if [ "$2" = 0 ]; then
+    create_sops_yaml "$sops_yaml"
+    add_recipient "$sops_yaml" "$PQ_RECIPIENT" "$(hostname)" '' || true
+    printf "glassine: created .sops.yaml with this host's post-quantum age key (from %s)\n" "$PQ_SOURCE"
+    printf 'glassine: add more recipients with: glassine allow <age1pq1… | recipients file>\n'
+    return 0
+  fi
+  local pub='' candidate t b _rest
+  for candidate in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub"; do
+    if [ -f "$candidate" ]; then
+      pub=$candidate
+      break
+    fi
+  done
+  if [ -z "$pub" ]; then
+    warn 'no .sops.yaml and no ~/.ssh key found — bootstrap recipients with: glassine allow <key>'
+    return 0
+  fi
+  create_sops_yaml "$sops_yaml"
+  read -r t b _rest <"$pub"
+  add_recipient "$sops_yaml" "$t $b" "${_rest:-$(hostname)}" '' || true
+  printf "glassine: created .sops.yaml with this host's SSH key (%s)\n" "$pub"
+  warn 'WARNING: --classical: an SSH key is not post-quantum — this repository is classical-strength until its rules hold only age1pq1 keys'
+}
+
+cmd_init() { # [--classical]
+  local classical=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+    --classical)
+      classical=1
+      shift
+      ;;
+    *) die "usage: glassine init [--classical]  (unknown argument: $1)" ;;
+    esac
+  done
   local root
   root=$(git rev-parse --show-toplevel 2>/dev/null) || die 'not inside a git repository'
   need_sops
+  [ -f "$root/.sops.yaml" ] || [ "$classical" = 1 ] || ensure_pq_identity
   command -v glassine >/dev/null 2>&1 ||
     warn 'glassine is not on PATH; the filters below will fail until it is'
 
@@ -990,27 +1281,10 @@ cmd_init() {
   git config merge.glassine.name 'glassine three-way merge of sops envelopes'
   git config merge.glassine.driver 'glassine merge %O %A %B %L %P'
 
-  if [ ! -f "$root/.sops.yaml" ]; then
-    local pub='' candidate t b _rest
-    for candidate in "$HOME/.ssh/id_ed25519.pub" "$HOME/.ssh/id_rsa.pub"; do
-      if [ -f "$candidate" ]; then
-        pub=$candidate
-        break
-      fi
-    done
-    if [ -n "$pub" ]; then
-      create_sops_yaml "$root/.sops.yaml"
-      read -r t b _rest <"$pub"
-      add_recipient "$root/.sops.yaml" "$t $b" "${_rest:-$(hostname)}" '' || true
-      printf "glassine: created .sops.yaml with this host's key (%s)\n" "$pub"
-      printf 'glassine: add more recipients with: glassine allow <key | key.pub | github:user>\n'
-    else
-      warn 'no .sops.yaml and no ~/.ssh key found — bootstrap recipients with: glassine allow <key>'
-    fi
-  fi
+  [ -f "$root/.sops.yaml" ] || bootstrap_sops_yaml "$root" "$classical"
 
   if ! has_identity; then
-    warn 'no decryption identity found — no SSH key pairs in ~/.ssh, no glassine.identity config, no sops env vars; envelopes will pass through as ciphertext'
+    warn 'no decryption identity found — no age keys file, no SSH key pairs in ~/.ssh, no glassine.identity config, no sops env vars; envelopes will pass through as ciphertext'
   fi
 
   # Refresh worktree copies that are still ciphertext (e.g. right after
@@ -1241,6 +1515,7 @@ cmd_check() {
   if [ -f "$root/.sops.yaml" ] && sops_yaml_managed "$root/.sops.yaml"; then
     policy_loaded=1
     load_policy_rules "$root/.sops.yaml"
+    warn_classical_rules "$root/.sops.yaml"
   fi
   while IFS= read -r -d '' f; do
     # Empty blobs pass through unencrypted by design — nothing to protect.
@@ -1268,7 +1543,10 @@ cmd_check() {
 }
 
 cmd_status() {
+  local root
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || die 'not inside a git repository'
   ensure_tmpdir
+  [ ! -f "$root/.sops.yaml" ] || warn_classical_rules "$root/.sops.yaml"
   local f state blob="$GLASSINE_TMPDIR/blob"
   while IFS= read -r -d '' f; do
     state='not-staged'
@@ -1293,14 +1571,23 @@ USAGE
   glassine <command> [args]
 
 COMMANDS
-  init           configure this repository (idempotent): filters + merge
-                 driver; bootstraps .sops.yaml with this host's SSH key;
-                 decrypts still-encrypted worktree files (e.g. after cloning)
+  init [--classical]
+                 configure this repository (idempotent): filters + merge
+                 driver; bootstraps a missing .sops.yaml with this host's
+                 post-quantum age key (age1pq1, read from SOPS_AGE_KEY_FILE or
+                 sops' keys.txt, minted there by age-keygen >= 1.4.0 if
+                 absent); decrypts still-encrypted worktree files (e.g. after
+                 cloning). --classical bootstraps from this host's SSH key
+                 instead, as before 0.10 (not post-quantum)
   protect <g>…   protect globs: writes .gitattributes lines and encrypts any
                  already-tracked plaintext matches
-  allow [--path <glob>] <r>…
-                 add recipients: a literal key, a .pub file, or github:user
-                 (fetches github.com/<user>.keys); re-encrypts managed files.
+  allow [--path <glob>] [--classical] <r>…
+                 add recipients and re-encrypt managed files: a literal
+                 age1pq1… key, or a file of them (an age recipients file, or
+                 the `# public key:` lines of an age-keygen identity file).
+                 Classical recipients — ssh-ed25519/ssh-rsa keys and .pub
+                 files, X25519 age1… keys, github:user (SSH keys only) — are
+                 refused unless --classical is given.
                  --path scopes them to files matching <glob>: the scoped rule
                  is seeded with the repo-wide recipients, so it only ever
                  widens access, and only its own files rotate
@@ -1308,9 +1595,11 @@ COMMANDS
                  remove recipients matching <pat> and rotate data keys
                  (forward-only: rotate secret values too on compromise);
                  --path removes them from that scoped rule only
-  status         list managed files and their index state
+  status         list managed files and their index state; like check, warns
+                 about rules still holding a classical recipient
   check          fail if any staged managed file is unencrypted (pre-commit);
                  also advises (non-fatally) on binary content under glassine
+                 and on every rule still holding a classical recipient
   rotate [f…]    force re-encryption with fresh data keys under .sops.yaml;
                  re-mints still-ciphertext worktree copies where a key allows,
                  and reports the files it cannot re-encrypt
@@ -1334,7 +1623,7 @@ ENVIRONMENT
 QUICKSTART (per repository)
   glassine init
   glassine protect 'secrets/**'
-  glassine allow github:teammate     # optional
+  glassine allow age1pq1…            # optional: a teammate's age-keygen key
 EOF
 }
 

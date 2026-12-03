@@ -20,9 +20,10 @@ hooks to sops.
 ```
 
 Like [transcrypt](https://github.com/elasticdog/transcrypt), but with sops
-underneath: per-host SSH keys instead of one shared password, real recipient
-management, revocation that doesn't orphan history, and a maintained crypto
-engine — glassine itself contains **zero cryptographic decisions**.
+underneath: per-host post-quantum age keys instead of one shared password,
+real recipient management, revocation that doesn't orphan history, and a
+maintained crypto engine — glassine itself contains **zero cryptographic
+decisions**, beyond refusing classical keys unless you ask for them.
 
 Status: in daily use on my own repositories. It has not had an external
 security review; see [Limitations](#limitations).
@@ -34,9 +35,10 @@ curl -fsSL https://raw.githubusercontent.com/DJRHails/glassine/main/glassine \
   -o ~/.local/bin/glassine && chmod +x ~/.local/bin/glassine
 ```
 
-Requires `git` ≥ 2.25 and [`sops`](https://github.com/getsops/sops) ≥ 3.10
-(`brew install sops`). `perl`, where present, speeds up `glassine init` on a
-fresh clone; without it init behaves the same, only slower.
+Requires `git` ≥ 2.25, [`sops`](https://github.com/getsops/sops) ≥ 3.12 and
+[`age`](https://github.com/FiloSottile/age) ≥ 1.4.0 (`brew install sops age`).
+`perl`, where present, speeds up `glassine init` on a fresh clone; without it
+init behaves the same, only slower.
 
 ## Quickstart
 
@@ -44,19 +46,46 @@ In any repository:
 
 ```bash
 glassine init                 # wires filters + merge driver; creates .sops.yaml
-                              # with this host's ~/.ssh/id_ed25519.pub
+                              # with this host's post-quantum age key
 glassine protect 'secrets/**' # choose what to protect (writes .gitattributes;
                               # encrypts any already-tracked matches)
 ```
 
 Then just work: files under `secrets/` are plaintext in your tree and
 envelopes in every commit. `git diff` shows plaintext, merges happen in
-plaintext. Hosts decrypt with their own SSH keys — no extra key material.
-sops probes `~/.ssh/id_ed25519` and `~/.ssh/id_rsa` itself; for keys under
-any other name (`id_github`, `id_work`, …) glassine scans `~/.ssh` for the
-pair matching the envelope's recipients and pins the winner as
-`git config glassine.identity` (override with
-`SOPS_AGE_SSH_PRIVATE_KEY_FILE`).
+plaintext.
+
+Each host decrypts with its own age identity, in the keys file sops already
+reads (`SOPS_AGE_KEY_FILE`, else `~/.config/sops/age/keys.txt`;
+`~/Library/Application Support/sops/age/keys.txt` on macOS). If the host has
+no `age1pq1` identity yet, `init` mints one there with `age-keygen` (mode
+0600) — back that file up. Without age ≥ 1.4.0, `init` stops and says so.
+
+## Post-quantum by default
+
+Since 0.10, glassine only grants **post-quantum** recipients: age's hybrid
+ML-KEM-768 + X25519 keys (`age1pq1…`, the default from `age-keygen` 1.4.0).
+SSH keys and X25519 `age1…` keys rest on elliptic curves or RSA, which a
+large enough quantum computer breaks, and envelopes committed today are
+there to be harvested. sops wraps each data key to every recipient of a
+rule, so **a rule is only as strong as its weakest recipient**.
+
+- `allow` refuses `ssh-ed25519`, `ssh-rsa`, X25519 `age1…` and
+  `github:<user>` (GitHub publishes only SSH keys) with a message saying how
+  to get an `age1pq1` key. `--classical` grants them anyway, with a warning.
+- `init --classical` bootstraps from `~/.ssh/id_ed25519.pub` as before 0.10.
+- `check`, `status`, `allow` and `revoke` warn about every rule that still
+  holds a classical recipient. To migrate an existing repository: `allow`
+  each reader's `age1pq1` key, check that every host decrypts, then
+  `revoke` the old SSH keys.
+
+SSH identities still decrypt as before: sops probes `~/.ssh/id_ed25519` and
+`~/.ssh/id_rsa` itself, and for keys under any other name (`id_github`, …)
+glassine scans `~/.ssh` for the pair matching the envelope's recipients and
+pins the winner as `git config glassine.identity` (override with
+`SOPS_AGE_SSH_PRIVATE_KEY_FILE`). Age keys files are matched the same way, by
+the `# public key:` line `age-keygen` writes above each identity, so a keys
+file that opens nothing costs no sops call.
 
 On a fresh clone, `glassine init` decrypts the working tree in place — only
 the envelopes one of your keys can open; the rest are left as they are and
@@ -66,14 +95,20 @@ they round-trip safely and can never corrupt or leak anything.
 ## Sharing and revoking access
 
 ```bash
-glassine allow github:alice              # every SSH key on alice's GitHub account
-glassine allow ~/.ssh/id_ed25519.pub     # a key file
-glassine allow 'ssh-ed25519 AAAA… ci'    # a literal key
+glassine allow 'age1pq1… alice'          # a literal key, with a comment
+glassine allow alice.txt                 # a file of keys: `age-keygen -y` output,
+                                         # or the `# public key:` lines of a keys.txt
 glassine revoke alice                    # forward-only; rotates data keys
 
-glassine allow --path 'infra/**' github:bob   # bob reads infra/** only
-glassine revoke --path 'infra/**' bob         # …and loses just that again
+glassine allow --path 'infra/**' bob.txt # bob reads infra/** only
+glassine revoke --path 'infra/**' bob    # …and loses just that again
+
+glassine allow --classical github:carol  # SSH keys: allowed, but classical-strength
 ```
+
+A reader gets a key with `age-keygen >> ~/.config/sops/age/keys.txt` (age ≥
+1.4.0) and sends you the `# public key: age1pq1…` line — public, safe to
+paste anywhere.
 
 `allow` and `revoke` edit `.sops.yaml` and immediately re-encrypt managed
 files with fresh data keys (`sops rotate` semantics), so access changes take
@@ -100,12 +135,12 @@ policies are left alone.
 
 | Command | Purpose |
 |---|---|
-| `init` | configure filters + merge driver; bootstrap `.sops.yaml`; decrypt any still-encrypted worktree files |
+| `init [--classical]` | configure filters + merge driver; bootstrap `.sops.yaml` with this host's `age1pq1` key (`--classical`: its SSH key); decrypt any still-encrypted worktree files |
 | `protect <glob>…` | protect paths: write `.gitattributes` lines, encrypt already-tracked matches |
-| `allow [--path <glob>] <recipient>…` | add recipients (literal key, `.pub` file, or `github:user`) and rotate; `--path` scopes them to one glob |
+| `allow [--path <glob>] [--classical] <recipient>…` | add recipients (literal `age1pq1…` key or a file of them; with `--classical` also SSH keys, `.pub` files, X25519 keys, `github:user`) and rotate; `--path` scopes them to one glob |
 | `revoke [--path <glob>] <pattern>` | remove matching recipients and rotate (every rule keeps ≥1 recipient); `--path` scopes the removal |
-| `status` | list managed files and their index state |
-| `check` | fail if any staged managed file is unencrypted — use as a pre-commit hook |
+| `status` | list managed files and their index state; warn about classical-strength rules |
+| `check` | fail if any staged managed file is unencrypted or drifted — use as a pre-commit hook; warn (non-fatally) about classical-strength rules |
 | `rotate [files…]` | force re-encryption with fresh data keys under current `.sops.yaml` |
 | `uninstall` | remove filter config from the repository |
 
@@ -191,20 +226,26 @@ Day-to-day filter cost is listed under [Limitations](#limitations).
 - No external security review. sops and age do the cryptography; glassine's
   own code is git plumbing and recipient bookkeeping, covered by integration
   tests but not fuzzed or audited.
-- CI runs on Ubuntu and macOS with sops 3.13.1; Windows is untested. The
-  script does not check the `git` and `sops` minimum versions above, and CI
-  does not test at them.
+- glassine matches age keys files by their `# public key:` comments. A
+  hand-edited file whose comments name the wrong keys can make glassine skip
+  an envelope that file would open; a file with any uncommented identity is
+  always tried.
+- CI runs on Ubuntu and macOS with sops 3.13.1 and age 1.4.0; Windows is
+  untested. The script does not check the `git` and `sops` minimum versions
+  above (for `age` it checks that `age-keygen` mints post-quantum keys), and
+  CI does not test at them.
 
 ## Running the tests
 
 ```bash
-# requires git, sops, ssh-keygen (and shellcheck for the lint step)
+# requires git, sops, ssh-keygen, age-keygen >= 1.4.0 (and shellcheck)
 bash test/run.sh
 shellcheck -x glassine test/run.sh
 ```
 
-Each scenario in `test/run.sh` builds throwaway repositories and fresh
-ed25519 keys in a temp directory and drives real `git` and `sops`. CI runs
+Each scenario in `test/run.sh` builds throwaway repositories, fresh ed25519
+keys and age identities in a temp directory and drives real `git` and
+`sops`. CI runs
 the suite on every push to `main` and every PR, on Ubuntu and macOS, plus
 `shellcheck` on Linux.
 
