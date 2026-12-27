@@ -1073,7 +1073,8 @@ git_q clone "$ORIGIN" "$WORK/clone-inplace"
   ENVELOPES=$(git ls-files -z secrets | xargs -0 grep -lF 'ENC[AES256_GCM' -- | wc -l | tr -d ' ')
   [ "$ENVELOPES" -ge 2 ] || fail "clone-inplace landed only $ENVELOPES envelope(s)"
   : >"$WORK/sopscalls"
-  INIT_OUT=$(PATH="$WORK/sopsshim:$PATH" as_host hosta glassine init 2>&1) ||
+  # GIT_OPTIONAL_LOCKS=0 (some tools export it) must not stop init settling the index.
+  INIT_OUT=$(GIT_OPTIONAL_LOCKS=0 PATH="$WORK/sopsshim:$PATH" as_host hosta glassine init 2>&1) ||
     fail "in-place init failed: $INIT_OUT"
   case "$INIT_OUT" in
   *"decrypted $ENVELOPES file(s)"*) : ;;
