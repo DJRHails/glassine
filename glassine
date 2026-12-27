@@ -10,7 +10,7 @@
 # https://github.com/DJRHails/glassine
 set -euo pipefail
 
-readonly VERSION='0.10.0'
+readonly VERSION='0.10.1'
 
 GLASSINE_TMPDIR=''
 
@@ -1150,6 +1150,16 @@ while (defined(my $first = pkt())) {
 EOF
 }
 
+# Sleep into the next second. An index written in the same second as the files it
+# describes is racy to git: it cannot trust their stat, so every later `git
+# diff` re-encrypts each envelope to compare it, until something rewrites the
+# index (~9 s a time on a 174-envelope clone).
+wait_for_next_second() {
+  local now
+  now=$(date +%s)
+  while [ "$(date +%s)" = "$now" ]; do sleep 0.1; done
+}
+
 # Parallelism for init's refresh: one decrypt per core unless GLASSINE_JOBS
 # says otherwise. getconf answers on both Linux and macOS (nproc does not
 # exist on macOS, sysctl not on Linux); anything unusable means 4.
@@ -1333,7 +1343,8 @@ cmd_init() { # [--classical]
   # one sh per file, serially) is skipped: the workers only decrypt into the
   # cache, every openable envelope takes the delete-and-checkout route, and
   # the one checkout installs the plaintexts through write_refresh_filter's
-  # long-running filter, so git writes the files and their stat itself. A
+  # long-running filter, so git writes the files and their stat itself. One
+  # `git status` through the same filter then settles the racy index. A
   # checkout that fails under the filter is re-run without it.
   ensure_tmpdir
   local f refreshed=0 opaque='' entry filter=''
@@ -1381,6 +1392,7 @@ cmd_init() { # [--classical]
       xargs -0 git -C "$root" ls-files -sz --full-name -- <"$rewritten" |
         git -C "$root" update-index -z --index-info
       write_refresh_clean "$helper"
+      wait_for_next_second
       # git hands the command to `sh -c` with %f already single-quoted, so
       # the helper is sourced with the path in $p rather than exec'd as a
       # second sh: one process fewer per rewritten file. The value is
@@ -1399,6 +1411,16 @@ cmd_init() { # [--classical]
         warn 'the checkout filter failed — re-checking out through the ordinary smudge'
         git -C "$root" checkout --pathspec-from-file="$pathspecs" --pathspec-file-nul --
       }
+      # The checkout wrote the files and the index together, so have one `git
+      # status` verify and rewrite the index; the cached filter makes that free.
+      # Under an inherited GIT_OPTIONAL_LOCKS=0 status would skip the rewrite
+      # and still exit 0.
+      wait_for_next_second
+      # shellcheck disable=SC2016
+      GIT_OPTIONAL_LOCKS=1 GLASSINE_REFRESH_CACHE=$cache GLASSINE_REFRESH_FILTER=$filter \
+        git -C "$root" -c 'filter.glassine.process=exec perl "$GLASSINE_REFRESH_FILTER"' \
+        status --porcelain --untracked-files=no --ignore-submodules=all >/dev/null ||
+        warn 'could not refresh the index; the next git status will'
     elif [ -s "$fallback" ]; then
       xargs -0 rm -f -- <"$fallback"
       git checkout --pathspec-from-file="$pathspecs" --pathspec-file-nul --

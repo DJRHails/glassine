@@ -1073,7 +1073,8 @@ git_q clone "$ORIGIN" "$WORK/clone-inplace"
   ENVELOPES=$(git ls-files -z secrets | xargs -0 grep -lF 'ENC[AES256_GCM' -- | wc -l | tr -d ' ')
   [ "$ENVELOPES" -ge 2 ] || fail "clone-inplace landed only $ENVELOPES envelope(s)"
   : >"$WORK/sopscalls"
-  INIT_OUT=$(PATH="$WORK/sopsshim:$PATH" as_host hosta glassine init 2>&1) ||
+  # GIT_OPTIONAL_LOCKS=0 (some tools export it) must not stop init settling the index.
+  INIT_OUT=$(GIT_OPTIONAL_LOCKS=0 PATH="$WORK/sopsshim:$PATH" as_host hosta glassine init 2>&1) ||
     fail "in-place init failed: $INIT_OUT"
   case "$INIT_OUT" in
   *"decrypted $ENVELOPES file(s)"*) : ;;
@@ -1081,6 +1082,12 @@ git_q clone "$ORIGIN" "$WORK/clone-inplace"
   esac
   [ "$(grep -c '^decrypt ' "$WORK/sopscalls")" = "$ENVELOPES" ] ||
     fail "in-place init ran $(grep -c '^decrypt ' "$WORK/sopscalls") decrypts for $ENVELOPES envelopes (the reconcile paid sops)"
+  # An index written in the same second as the files makes git distrust every
+  # entry and re-encrypt it on each `git diff`; init must not leave one behind.
+  : >"$WORK/sopscalls"
+  PATH="$WORK/sopsshim:$PATH" as_host hosta git diff --quiet || fail 'git diff right after init found changes'
+  [ ! -s "$WORK/sopscalls" ] ||
+    fail "git diff right after init ran sops $(grep -c . "$WORK/sopscalls") time(s): init left a racy index"
   [ -z "$(as_host hosta git status --porcelain)" ] ||
     fail "in-place refresh left the index disagreeing with the worktree: $(as_host hosta git status --porcelain)"
   while IFS= read -r -d '' f; do
@@ -1092,9 +1099,7 @@ git_q clone "$ORIGIN" "$WORK/clone-inplace"
   done < <(git ls-files -z secrets)
   [ -x secrets/run.sh ] || fail 'in-place refresh dropped the executable bit'
   [ -z "$(find secrets -name '.glassine-refresh.*')" ] || fail 'in-place refresh left a temp file behind'
-  # A file written in the same second as the index is "racily clean" and git
-  # re-verifies it by content once (the checkout refresh landed in the same
-  # second too); what must hold is that it still reads clean, cache gone.
+  # Still clean on a later status, now that init's cache is gone.
   [ -z "$(as_host hosta git status --porcelain)" ] ||
     fail 'a later git status read the refreshed files as modified'
 )
@@ -1312,6 +1317,9 @@ git_q clone "$ORIGIN" "$WORK/clone-noperl"
   ! grep -qx checkout "$WORK/gitcalls" || fail 'init without perl re-smudged through a checkout'
   [ "$(grep -c '^decrypt ' "$WORK/sopscalls")" = "$ENVELOPES" ] ||
     fail "init without perl ran $(grep -c '^decrypt ' "$WORK/sopscalls") decrypts for $ENVELOPES envelopes"
+  : >"$WORK/sopscalls"
+  PATH="$WORK/sopsshim:$PATH" as_host hosta git diff --quiet || fail 'git diff after a perl-less init found changes'
+  [ ! -s "$WORK/sopscalls" ] || fail 'a perl-less init left a racy index: git diff ran sops'
   grep -q 'ghp_demo123' secrets/creds.yaml || fail 'init without perl left the secret encrypted'
   [ -x secrets/run.sh ] || fail 'init without perl dropped the executable bit'
   [ -z "$(as_host hosta git status --porcelain)" ] ||
