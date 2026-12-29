@@ -193,7 +193,7 @@ Safety properties:
 
 glassine is built for dotfiles-sized repositories. On a fresh clone holding
 525 envelopes, `glassine init` decrypts the working tree in about 5 seconds,
-and faster with `perl` on the `PATH`. Envelopes that none of your keys can
+and in 1 to 2 seconds with `perl` on the `PATH`. Envelopes that none of your keys can
 open are skipped, so the same clone on a host with no matching key
 initialises in under a second. `init` decrypts one file per core in
 parallel; set `GLASSINE_JOBS` to change that.

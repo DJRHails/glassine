@@ -10,7 +10,7 @@
 # https://github.com/DJRHails/glassine
 set -euo pipefail
 
-readonly VERSION='0.10.0'
+readonly VERSION='0.11.0'
 
 GLASSINE_TMPDIR=''
 
@@ -232,11 +232,30 @@ readonly NON_AGE_MARK='created_at'
 # to the ~/.ssh scan instead of paying a sops call that must fail.
 sops_may_open() { # <envelope>
   has_blind_identity && return 0
-  local pattern=$NON_AGE_MARK pub
+  load_sops_marks
+  LC_ALL=C grep -aqF "${SOPS_MARKS[@]}" -- "$1"
+}
+
+# What an envelope sops could open without a blind identity carries, as grep
+# arguments. For -F only: a post-quantum recipient is ~2,000 characters, and
+# grep spends ~7 ms compiling one as a regex.
+SOPS_MARKS=()
+load_sops_marks() {
+  SOPS_MARKS=(-e "$NON_AGE_MARK")
+  local pub
   if [ ${#AGE_KEYS_PUBS[@]} -gt 0 ]; then
-    for pub in "${AGE_KEYS_PUBS[@]}"; do pattern="$pattern|$pub"; done
+    for pub in "${AGE_KEYS_PUBS[@]}"; do SOPS_MARKS+=(-e "$pub"); done
   fi
-  LC_ALL=C grep -aqE -- "$pattern" "$1"
+}
+
+# sops_may_open over a NUL-separated list: the ones it admits, on stdout.
+sops_may_open_among() { # <list>
+  if has_blind_identity; then
+    cat "$1"
+    return
+  fi
+  load_sops_marks
+  LC_ALL=C xargs -0 grep -laF --null "${SOPS_MARKS[@]}" -- <"$1" || true
 }
 
 # Split a NUL-separated envelope list into the ones some identity here can
@@ -1053,8 +1072,8 @@ exec glassine clean "$p" <"$entry/incoming"
 EOF
 }
 
-# init's fast path when perl is on PATH: the workers only decrypt into the
-# cache, and ONE checkout over the deleted worktree copies installs every
+# init's fast path when perl is on PATH: write_refresh_pool only decrypts into
+# the cache, and ONE checkout over the deleted worktree copies installs every
 # plaintext through this long-running filter (`filter.<driver>.process`,
 # gitattributes(5) "Long Running Filter Process"), wired with `-c` for that
 # one git call. git starts it once and speaks pkt-lines to it, so a file
@@ -1147,6 +1166,76 @@ while (defined(my $first = pkt())) {
   for (my $o = 0; $o < length $out; $o += 65516) { put(substr($out, $o, 65516)) }
   print '0000', '0000';
 }
+EOF
+}
+
+# init's decrypts when perl is on PATH: one process that reads every staged
+# envelope through a single `git cat-file --batch` and forks sops straight
+# from it, up to <jobs> at a time. A refresh-envelope worker costs a bash
+# start-up (parsing this script), a mkdir, a cat-file and two greps around
+# each sops call, about as much CPU as the decrypt itself on 526 envelopes.
+# Fills the same cache entries under the same rule, `decrypted` only once sops
+# exited 0, so init hands every file without that marker to the workers. A
+# fault with sops children in flight must not kill it: an orphaned sops could
+# still be writing the entry a worker is rewriting.
+write_refresh_pool() { # <file>
+  cat >"$1" <<'EOF'
+# glassine init's decrypt pool (see write_refresh_pool).
+use strict;
+use warnings;
+# An inherited SIG_IGN would reap the children itself and leave waitpid none.
+$SIG{CHLD} = 'DEFAULT';
+my ($root, $cache, $jobs, $envelope_mark) = @ARGV;
+my @files = do { local $/ = "\0"; map { chomp; $_ } <STDIN> };
+my %running;
+sub make_dirs {
+  my ($dir) = @_;
+  return if -d $dir;
+  make_dirs($1) if $dir =~ m{\A(.+)/[^/]+\z}s;
+  mkdir $dir;
+}
+sub spill {
+  my ($name, $bytes) = @_;
+  open(my $fh, '>', $name) or return 0;
+  binmode $fh;
+  print $fh $bytes;
+  return close $fh;
+}
+sub reap_one {
+  my $pid = waitpid(-1, 0);
+  my $entry = delete $running{$pid} or return;
+  spill("$entry/decrypted", '') if $? == 0;
+}
+# cat-file takes one object name per line, so a path holding a newline is left
+# to the workers. `:0:` because a bare `:1:x` names stage 1 of x.
+my @asked = grep { !/\n/ } map { substr($_, length($root) + 1) } @files;
+my $requests = "$cache.requests";
+spill($requests, join('', map { ":0:$_\n" } @asked)) or die "glassine pool: $requests: $!\n";
+open(STDIN, '<', $requests) or die "glassine pool: $requests: $!\n";
+open(my $blobs, '-|', 'git', '-C', $root, 'cat-file', '--batch') or die "glassine pool: git: $!\n";
+binmode $blobs;
+for my $path (@asked) {
+  my $header = <$blobs>;
+  last if !defined $header;
+  my ($size) = $header =~ /\A[0-9a-f]+ blob ([0-9]+)\n\z/ or next;
+  last if (read($blobs, my $envelope, $size + 1) // 0) != $size + 1;
+  chop $envelope;
+  my $entry = "$cache/$path";
+  next if $envelope !~ /$envelope_mark/;
+  make_dirs($entry);
+  next if !spill("$entry/envelope", $envelope);
+  reap_one() while keys %running >= $jobs;
+  my $pid = fork();
+  last if !defined $pid;
+  if (!$pid) {
+    open(STDIN, '<', '/dev/null') && open(STDOUT, '>', "$entry/plain") && open(STDERR, '>', '/dev/null')
+      && exec('sops', 'decrypt', '--filename-override', $path, "$entry/envelope");
+    require POSIX;
+    POSIX::_exit(127);
+  }
+  $running{$pid} = $entry;
+}
+reap_one() while %running;
 EOF
 }
 
@@ -1330,8 +1419,8 @@ cmd_init() { # [--classical]
   # exactly as before.
   #
   # With perl on PATH even that reconcile (~2.5 s of a ~4.4 s isogram init:
-  # one sh per file, serially) is skipped: the workers only decrypt into the
-  # cache, every openable envelope takes the delete-and-checkout route, and
+  # one sh per file, serially) is skipped: write_refresh_pool's one process
+  # decrypts into the cache (the workers take only what it leaves), every openable envelope takes the delete-and-checkout route, and
   # the one checkout installs the plaintexts through write_refresh_filter's
   # long-running filter, so git writes the files and their stat itself. A
   # checkout that fails under the filter is re-run without it.
@@ -1342,6 +1431,8 @@ cmd_init() { # [--classical]
   local cache="$GLASSINE_TMPDIR/refresh" fallback="$GLASSINE_TMPDIR/stale_fallback"
   local helper="$GLASSINE_TMPDIR/refresh_clean.sh"
   local rewritten="$GLASSINE_TMPDIR/stale_rewritten" rewritten_n=0
+  local pool="$GLASSINE_TMPDIR/refresh_pool.pl" pooled="$GLASSINE_TMPDIR/stale_pooled"
+  local unpooled="$GLASSINE_TMPDIR/stale_unpooled"
   local present="$GLASSINE_TMPDIR/managed_present" still="$GLASSINE_TMPDIR/stale_still"
   : >"$present"
   while IFS= read -r -d '' f; do
@@ -1357,9 +1448,22 @@ cmd_init() { # [--classical]
     if command -v perl >/dev/null 2>&1; then
       filter="$GLASSINE_TMPDIR/refresh_filter.pl"
       write_refresh_filter "$filter"
+      write_refresh_pool "$pool"
+      sops_may_open_among "$stale" >"$pooled"
+      # Each sops is a fresh Go process that exits long before a garbage
+      # collection would pay for itself; the limit still bounds a huge file.
+      GOGC=off GOMEMLIMIT=256MiB perl "$pool" "$root" "$cache" "$(refresh_jobs)" "$ENVELOPE_MARK" \
+        <"$pooled" || warn 'the decrypt pool failed — decrypting one process per file'
     fi
-    GLASSINE_REFRESH_CACHE_ONLY=${filter:+1} xargs -0 -n 1 -P "$(refresh_jobs)" \
-      glassine refresh-envelope "$root" "$cache" <"$stale" || true
+    # The workers take what the pool left: no perl, an envelope only a scanned
+    # ~/.ssh key opens, one sops refused.
+    : >"$unpooled"
+    while IFS= read -r -d '' f; do
+      [ -f "$cache/${f#"$root/"}/decrypted" ] || printf '%s\0' "$f" >>"$unpooled"
+    done <"$stale"
+    [ ! -s "$unpooled" ] ||
+      GLASSINE_REFRESH_CACHE_ONLY=${filter:+1} xargs -0 -n 1 -P "$(refresh_jobs)" \
+        glassine refresh-envelope "$root" "$cache" <"$unpooled" || true
     : >"$pathspecs"
     : >"$fallback"
     : >"$rewritten"

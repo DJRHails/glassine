@@ -1161,28 +1161,31 @@ git_q clone "$ORIGIN" "$WORK/clone-miss"
 ok 'a reconcile cache miss falls back to the ordinary clean and still reconciles'
 
 # --- 47: a corrupted cache envelope never reaches the index or a commit ----------------
-# The other half of an entry: the shim scribbles the worker's copy of the
-# staged envelope while its plaintext still matches. The reconcile hands the
+# The other half of an entry: a sops shim scribbles the cached copy of the
+# staged envelope once it is decrypted, by the pool or by a worker, while its
+# plaintext still matches. The reconcile hands the
 # garbage to git, which refuses it — a refresh only ever records stat for
 # content hashing to what is already staged — so the staged blob, the next
 # status (through the repository's own clean) and a commit all carry the true
 # envelope, and the worktree keeps its plaintext.
 
-cat >"$WORK/glassineshim/glassine" <<EOF
+mkdir -p "$WORK/scribbleshim"
+cat >"$WORK/scribbleshim/sops" <<EOF
 #!/usr/bin/env bash
-"$REAL_GLASSINE" "\$@"
+"$WORK/sopsshim/sops" "\$@"
 rc=\$?
-if [ "\$1" = refresh-envelope ] && [ -f "\$3/\${4#"\$2/"}/envelope" ]; then
-  printf 'mac: ENC[AES256_GCM,data:garbage]\n' >"\$3/\${4#"\$2/"}/envelope"
-fi
+case "\$rc \${!#}" in
+'0 '*/refresh/*/envelope) printf 'mac: ENC[AES256_GCM,data:garbage]\n' >"\${!#}" ;;
+esac
 exit \$rc
 EOF
+chmod +x "$WORK/scribbleshim/sops"
 git_q clone "$ORIGIN" "$WORK/clone-corrupt"
 (
   cd "$WORK/clone-corrupt"
   git config user.name test && git config user.email test@example.invalid
   BLOB_BEFORE=$(git rev-parse :secrets/creds.yaml)
-  INIT_OUT=$(PATH="$WORK/glassineshim:$PATH" as_host hosta glassine init 2>&1) ||
+  INIT_OUT=$(PATH="$WORK/scribbleshim:$PATH" as_host hosta glassine init 2>&1) ||
     fail "init failed on a corrupted cache envelope: $INIT_OUT"
   grep -q 'ghp_demo123' secrets/creds.yaml || fail 'the corrupted entry cost the plaintext'
   [ "$(git rev-parse :secrets/creds.yaml)" = "$BLOB_BEFORE" ] ||
@@ -1203,7 +1206,8 @@ ok 'a corrupted cache envelope never reaches the index or a commit; plaintext su
 # refresh-envelope leaves no marker when it cannot install a file (no staged
 # blob, a worktree envelope that differs from the index, a failed write); init
 # must then hand every such file to the ONE literal-pathspec checkout the
-# refresh used to be. The shim turns every worker into a silent no-op, so the
+# refresh used to be. The shims kill the pool and turn every worker into a
+# silent no-op, so the
 # whole stale list has to travel that route: exactly one checkout, plaintext
 # landed, index agreeing.
 
@@ -1212,13 +1216,20 @@ cat >"$WORK/glassineshim/glassine" <<EOF
 [ "\$1" != refresh-envelope ] || exit 0
 exec "$REAL_GLASSINE" "\$@"
 EOF
+mkdir -p "$WORK/deadpoolshim"
+cat >"$WORK/deadpoolshim/perl" <<EOF
+#!/usr/bin/env bash
+case "\$1" in */refresh_pool.pl) exit 9 ;; esac
+exec "$(command -v perl)" "\$@"
+EOF
+chmod +x "$WORK/deadpoolshim/perl"
 git_q clone "$ORIGIN" "$WORK/clone-fallback"
 (
   cd "$WORK/clone-fallback"
   git config user.name test && git config user.email test@example.invalid
   ENVELOPES=$(git ls-files -z secrets | xargs -0 grep -lF 'ENC[AES256_GCM' -- | wc -l | tr -d ' ')
   : >"$WORK/gitcalls"
-  INIT_OUT=$(PATH="$WORK/glassineshim:$WORK/gitshim:$PATH" as_host hosta glassine init 2>&1) ||
+  INIT_OUT=$(PATH="$WORK/deadpoolshim:$WORK/glassineshim:$WORK/gitshim:$PATH" as_host hosta glassine init 2>&1) ||
     fail "init failed when no worker landed its envelope: $INIT_OUT"
   [ "$(grep -c '^checkout$' "$WORK/gitcalls" || true)" = 1 ] ||
     fail "the fallback ran $(grep -c '^checkout$' "$WORK/gitcalls" || true) checkouts for $ENVELOPES envelopes, not one"
@@ -1320,36 +1331,27 @@ git_q clone "$ORIGIN" "$WORK/clone-noperl"
 ok 'without perl, init decrypts in place and reconciles the index as before'
 
 # --- 52: with perl, one filtered checkout installs the plaintext ---------------------
-# The checkout filter serves a worker's plaintext only when the blob git hands
-# it IS the envelope that worker decrypted. The shim scribbles every cached
+# The checkout filter serves a cached plaintext only when the blob git hands
+# it IS the envelope it was decrypted from. The shim scribbles every cached
 # envelope, so the filter must miss and run the ordinary smudge (a second sops
 # call) — one checkout, no reconcile, the index untouched. hostb-only.yaml is
 # opaque to hosta's key although the env identity makes it look openable: the
-# worker's decrypt fails and it stays ciphertext, byte-identical, and listed.
+# pool's decrypt and the worker's both fail and it stays ciphertext, byte-identical, and listed.
 
-cat >"$WORK/glassineshim/glassine" <<EOF
-#!/usr/bin/env bash
-"$REAL_GLASSINE" "\$@"
-rc=\$?
-if [ "\$1" = refresh-envelope ] && [ -f "\$3/\${4#"\$2/"}/envelope" ]; then
-  printf 'mac: ENC[AES256_GCM,data:garbage]\n' >"\$3/\${4#"\$2/"}/envelope"
-fi
-exit \$rc
-EOF
 git_q clone "$MIXED" "$WORK/clone-filter"
 (
   cd "$WORK/clone-filter"
   BLOB_BEFORE=$(git rev-parse :secrets/shared.yaml)
   : >"$WORK/gitcalls"
   : >"$WORK/sopscalls"
-  INIT_OUT=$(PATH="$WORK/glassineshim:$WORK/gitshim:$WORK/sopsshim:$PATH" as_host hosta glassine init 2>&1) ||
+  INIT_OUT=$(PATH="$WORK/scribbleshim:$WORK/gitshim:$PATH" as_host hosta glassine init 2>&1) ||
     fail "init failed through the checkout filter: $INIT_OUT"
   [ "$(grep -c '^checkout$' "$WORK/gitcalls" || true)" = 1 ] ||
     fail "the filtered refresh ran $(grep -c '^checkout$' "$WORK/gitcalls" || true) checkouts, not one"
   ! grep -qx update-index "$WORK/gitcalls" || fail 'the filtered refresh still reconciled the index'
   grep -q 'shared: demo-shared' secrets/shared.yaml || fail 'the filter miss did not land the plaintext'
   [ "$(grep -c '^decrypt .*shared\.yaml' "$WORK/sopscalls")" = 2 ] ||
-    fail "the filter miss ran $(grep -c '^decrypt .*shared\.yaml' "$WORK/sopscalls") decrypts, not the worker's plus the smudge's"
+    fail "the filter miss ran $(grep -c '^decrypt .*shared\.yaml' "$WORK/sopscalls") decrypts, not the pool's plus the smudge's"
   [ "$(git rev-parse :secrets/shared.yaml)" = "$BLOB_BEFORE" ] || fail 'the filter miss changed the index'
   git cat-file blob :secrets/hostb-only.yaml | cmp -s - secrets/hostb-only.yaml ||
     fail 'the filtered refresh altered the envelope its key could not open'
@@ -1655,5 +1657,53 @@ git_q clone "$WORK/pqrepo" "$WORK/clone-pqcmd"
   grep -q 'tok: pq-demo' secrets/a.yaml || fail 'an identity from SOPS_AGE_KEY_CMD was never tried'
 )
 ok 'keys files are matched against envelope recipients; uncommented ones are still tried'
+
+# --- 60: with perl, one pool process decrypts; what it leaves goes to the workers ---
+# The pool reads the blobs through one cat-file and forks sops itself, so no
+# refresh-envelope worker runs, except for a path cat-file cannot be asked for
+# (a newline). `1:x` must not be read as stage 1 of x. A pool that dies costs
+# nothing but the per-file workers, and an envelope only a scanned ~/.ssh key
+# opens is theirs from the start.
+
+git_q clone "$ORIGIN" "$WORK/poolorigin"
+(
+  cd "$WORK/poolorigin"
+  git config user.name test && git config user.email test@example.invalid
+  as_host hosta glassine init >/dev/null 2>&1 || fail 'init of the pool fixture failed'
+  printf 'odd: stage\n' >'secrets/1:creds.yaml'
+  printf 'odd: newline\n' >$'secrets/new\nline.yaml'
+  as_host hosta git add secrets && as_host hosta git commit -qm 'awkward names'
+)
+cat >"$WORK/glassineshim/glassine" <<EOF
+#!/usr/bin/env bash
+[ "\$1" != refresh-envelope ] || printf 'worker\n' >>"$WORK/workercalls"
+exec "$REAL_GLASSINE" "\$@"
+EOF
+mkdir -p "$WORK/scanhome/.ssh"
+cp "$WORK/keys/hosta" "$WORK/scanhome/.ssh/id_scanned"
+cp "$WORK/keys/hosta.pub" "$WORK/scanhome/.ssh/id_scanned.pub"
+pool_init() { # <clone> <expected workers, or all> <PATH prefix> <env assignment>
+  git_q clone "$WORK/poolorigin" "$WORK/$1"
+  cd "$WORK/$1"
+  local envelopes workers=$2 out
+  envelopes=$(git ls-files -z secrets | xargs -0 grep -lF --null 'ENC[AES256_GCM' -- | tr -cd '\0' | wc -c | tr -d ' ')
+  [ "$workers" != all ] || workers=$envelopes
+  : >"$WORK/workercalls"
+  out=$(env "$4" PATH="$3$WORK/glassineshim:$PATH" glassine init 2>&1) || fail "$1: init failed: $out"
+  case "$out" in
+  *"decrypted $envelopes file(s)"*) : ;;
+  *) fail "$1: init miscounted the refresh: $out" ;;
+  esac
+  [ "$(grep -c worker "$WORK/workercalls" || true)" = "$workers" ] ||
+    fail "$1: $(grep -c worker "$WORK/workercalls" || true) workers ran, not $workers"
+  grep -q 'ghp_demo123' secrets/creds.yaml || fail "$1: the secret is still encrypted"
+  [ "$(cat 'secrets/1:creds.yaml')" = 'odd: stage' ] || fail "$1: 1:creds.yaml holds the wrong plaintext"
+  [ "$(cat $'secrets/new\nline.yaml')" = 'odd: newline' ] || fail "$1: the newline path holds the wrong plaintext"
+  [ -z "$(env "$4" git status --porcelain)" ] || fail "$1: init left the index disagreeing"
+}
+(pool_init clone-pool 1 '' "SOPS_AGE_SSH_PRIVATE_KEY_FILE=$WORK/keys/hosta")
+(pool_init clone-deadpool all "$WORK/deadpoolshim:" "SOPS_AGE_SSH_PRIVATE_KEY_FILE=$WORK/keys/hosta")
+(pool_init clone-scanned all '' "HOME=$WORK/scanhome")
+ok 'with perl, one pool decrypts; a dead pool and a scanned key fall to the workers'
 
 printf '\nall %d tests passed\n' "$PASS"
