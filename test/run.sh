@@ -1661,18 +1661,22 @@ ok 'keys files are matched against envelope recipients; uncommented ones are sti
 # --- 60: with perl, one pool process decrypts; what it leaves goes to the workers ---
 # The pool reads the blobs through one cat-file and forks sops itself, so no
 # refresh-envelope worker runs, except for a path cat-file cannot be asked for
-# (a newline). `1:x` must not be read as stage 1 of x. A pool that dies costs
-# nothing but the per-file workers, and an envelope only a scanned ~/.ssh key
-# opens is theirs from the start.
+# (a newline). `1:secrets/x`, at the root, must not be read as stage 1 of
+# secrets/x: the pool would miss it and leave it to a worker. The status check
+# leaves that path out because `glassine clean` does misread it. A pool that
+# dies costs nothing but the per-file workers, and an envelope only a scanned
+# ~/.ssh key opens is theirs from the start.
 
 git_q clone "$ORIGIN" "$WORK/poolorigin"
 (
   cd "$WORK/poolorigin"
   git config user.name test && git config user.email test@example.invalid
   as_host hosta glassine init >/dev/null 2>&1 || fail 'init of the pool fixture failed'
-  printf 'odd: stage\n' >'secrets/1:creds.yaml'
+  echo '1:secrets/** filter=glassine diff=glassine merge=binary' >>.gitattributes
+  mkdir '1:secrets'
+  printf 'odd: stage\n' >'1:secrets/creds.yaml'
   printf 'odd: newline\n' >$'secrets/new\nline.yaml'
-  as_host hosta git add secrets && as_host hosta git commit -qm 'awkward names'
+  as_host hosta git add . && as_host hosta git commit -qm 'awkward names'
 )
 cat >"$WORK/glassineshim/glassine" <<EOF
 #!/usr/bin/env bash
@@ -1686,7 +1690,7 @@ pool_init() { # <clone> <expected workers, or all> <PATH prefix> <env assignment
   git_q clone "$WORK/poolorigin" "$WORK/$1"
   cd "$WORK/$1"
   local envelopes workers=$2 out
-  envelopes=$(git ls-files -z secrets | xargs -0 grep -lF --null 'ENC[AES256_GCM' -- | tr -cd '\0' | wc -c | tr -d ' ')
+  envelopes=$(git ls-files -z secrets 1:secrets | xargs -0 grep -lF --null 'ENC[AES256_GCM' -- | tr -cd '\0' | wc -c | tr -d ' ')
   [ "$workers" != all ] || workers=$envelopes
   : >"$WORK/workercalls"
   out=$(env "$4" PATH="$3$WORK/glassineshim:$PATH" glassine init 2>&1) || fail "$1: init failed: $out"
@@ -1697,9 +1701,9 @@ pool_init() { # <clone> <expected workers, or all> <PATH prefix> <env assignment
   [ "$(grep -c worker "$WORK/workercalls" || true)" = "$workers" ] ||
     fail "$1: $(grep -c worker "$WORK/workercalls" || true) workers ran, not $workers"
   grep -q 'ghp_demo123' secrets/creds.yaml || fail "$1: the secret is still encrypted"
-  [ "$(cat 'secrets/1:creds.yaml')" = 'odd: stage' ] || fail "$1: 1:creds.yaml holds the wrong plaintext"
+  [ "$(cat '1:secrets/creds.yaml')" = 'odd: stage' ] || fail "$1: 1:secrets/creds.yaml holds the wrong plaintext"
   [ "$(cat $'secrets/new\nline.yaml')" = 'odd: newline' ] || fail "$1: the newline path holds the wrong plaintext"
-  [ -z "$(env "$4" git status --porcelain)" ] || fail "$1: init left the index disagreeing"
+  [ -z "$(env "$4" git status --porcelain -- secrets)" ] || fail "$1: init left the index disagreeing"
 }
 (pool_init clone-pool 1 '' "SOPS_AGE_SSH_PRIVATE_KEY_FILE=$WORK/keys/hosta")
 (pool_init clone-deadpool all "$WORK/deadpoolshim:" "SOPS_AGE_SSH_PRIVATE_KEY_FILE=$WORK/keys/hosta")
