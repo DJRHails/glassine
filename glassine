@@ -1420,10 +1420,11 @@ cmd_init() { # [--classical]
   #
   # With perl on PATH even that reconcile (~2.5 s of a ~4.4 s isogram init:
   # one sh per file, serially) is skipped: write_refresh_pool's one process
-  # decrypts into the cache (the workers take only what it leaves), every openable envelope takes the delete-and-checkout route, and
-  # the one checkout installs the plaintexts through write_refresh_filter's
-  # long-running filter, so git writes the files and their stat itself. A
-  # checkout that fails under the filter is re-run without it.
+  # decrypts into the cache (the workers take only what it leaves), every
+  # openable envelope takes the delete-and-checkout route, and the one checkout
+  # installs the plaintexts through write_refresh_filter's long-running filter,
+  # so git writes the files and their stat itself. A checkout that fails under
+  # the filter is re-run without it.
   ensure_tmpdir
   local f refreshed=0 opaque='' entry filter=''
   local stale="$GLASSINE_TMPDIR/stale" pathspecs="$GLASSINE_TMPDIR/stale_pathspecs"

@@ -1207,9 +1207,8 @@ ok 'a corrupted cache envelope never reaches the index or a commit; plaintext su
 # blob, a worktree envelope that differs from the index, a failed write); init
 # must then hand every such file to the ONE literal-pathspec checkout the
 # refresh used to be. The shims kill the pool and turn every worker into a
-# silent no-op, so the
-# whole stale list has to travel that route: exactly one checkout, plaintext
-# landed, index agreeing.
+# silent no-op, so the whole stale list has to travel that route: exactly one
+# checkout, plaintext landed, index agreeing.
 
 cat >"$WORK/glassineshim/glassine" <<EOF
 #!/usr/bin/env bash
@@ -1336,7 +1335,8 @@ ok 'without perl, init decrypts in place and reconciles the index as before'
 # envelope, so the filter must miss and run the ordinary smudge (a second sops
 # call) — one checkout, no reconcile, the index untouched. hostb-only.yaml is
 # opaque to hosta's key although the env identity makes it look openable: the
-# pool's decrypt and the worker's both fail and it stays ciphertext, byte-identical, and listed.
+# pool's decrypt and the worker's both fail and it stays ciphertext,
+# byte-identical, and listed.
 
 git_q clone "$MIXED" "$WORK/clone-filter"
 (
